@@ -1,9 +1,16 @@
 'use client';
 
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { supabase } from '@/lib/supabase';
 import StockWorkflow from '@/components/StockWorkflow';
 import ReportsDashboard from '@/components/ReportsDashboard';
+import OrderWorkflow from '@/components/OrderWorkflow';
+
+const WAREHOUSE_NAMES = {
+  'DEPO-1': 'Pamukkale Depo',
+  'DEPO-2': 'Merkezefendi Depo',
+  'DEPO-3': 'Acıpayam Depo',
+};
 
 export default function AtlasDepoApp() {
   const [session, setSession] = useState(null);
@@ -22,11 +29,13 @@ export default function AtlasDepoApp() {
   const [products, setProducts] = useState([]);
   const [stocks, setStocks] = useState([]);
   const [transactions, setTransactions] = useState([]);
+  const [pendingOrders, setPendingOrders] = useState([]);
   const [dataLoading, setDataLoading] = useState(false);
   const [dataError, setDataError] = useState('');
 
-  // Depo sorumlusu ana menü durumu: 'MENU' | 'OPERATIONS' | 'REPORTS'
-  const [supervisorView, setSupervisorView] = useState('MENU');
+  // Ana menü durumu: 'MENU' | 'OPERATIONS' | 'REPORTS' | 'ORDERS'
+  const [activeView, setActiveView] = useState('MENU');
+  const [orderStartTab, setOrderStartTab] = useState('MENU');
 
   useEffect(() => {
     supabase.auth.getSession().then(({ data: { session } }) => {
@@ -45,7 +54,8 @@ export default function AtlasDepoApp() {
 
   useEffect(() => {
     if (session?.user) {
-      setSupervisorView('MENU');
+      setActiveView('MENU');
+      setOrderStartTab('MENU');
       loadAllData(session.user.id);
     } else {
       setProfile(null);
@@ -54,16 +64,21 @@ export default function AtlasDepoApp() {
       setProducts([]);
       setStocks([]);
       setTransactions([]);
-      setSupervisorView('MENU');
+      setPendingOrders([]);
+      setActiveView('MENU');
+      setOrderStartTab('MENU');
     }
   }, [session]);
 
   async function loadAllData(userId) {
+    const targetUserId = userId || session?.user?.id;
+    if (!targetUserId) return;
+
     setDataLoading(true);
     setDataError('');
 
-    const [profRes, allProfRes, locRes, prodRes, stockRes, txRes] = await Promise.all([
-      supabase.from('profiles').select('*').eq('id', userId).single(),
+    const [profRes, allProfRes, locRes, prodRes, stockRes, txRes, pendingRes] = await Promise.all([
+      supabase.from('profiles').select('*').eq('id', targetUserId).single(),
       supabase.from('profiles').select('*'),
       supabase.from('locations').select('*').order('warehouse_code').order('shelf_code'),
       supabase.from('products').select('*').order('sku'),
@@ -73,6 +88,11 @@ export default function AtlasDepoApp() {
         .select('*')
         .order('created_at', { ascending: false })
         .limit(250),
+      supabase
+        .from('orders')
+        .select('*')
+        .eq('status', 'Sorumlu Onayı Bekliyor')
+        .order('created_at', { ascending: false }),
     ]);
 
     const firstError = locRes.error || prodRes.error || stockRes.error || txRes.error;
@@ -86,6 +106,7 @@ export default function AtlasDepoApp() {
     if (prodRes.data) setProducts(prodRes.data);
     if (stockRes.data) setStocks(stockRes.data);
     if (txRes.data) setTransactions(txRes.data);
+    if (pendingRes.data) setPendingOrders(pendingRes.data);
     setDataLoading(false);
   }
 
@@ -110,6 +131,39 @@ export default function AtlasDepoApp() {
   }
 
   const isSupervisor = profile?.role === 'sorumlu';
+  const isPersonnel = profile?.role === 'personel';
+  const assignedWarehouse = isPersonnel ? profile?.assigned_warehouse || '' : '';
+  const assignedWarehouseName = WAREHOUSE_NAMES[assignedWarehouse] || assignedWarehouse;
+
+  // Personel için kendi deposunun lokasyon, stok ve hareket verileri
+  const scopedLocations = useMemo(() => {
+    if (isPersonnel) {
+      return assignedWarehouse
+        ? locations.filter((l) => l.warehouse_code === assignedWarehouse)
+        : [];
+    }
+    return locations;
+  }, [isPersonnel, assignedWarehouse, locations]);
+
+  const scopedStocks = useMemo(() => {
+    if (isPersonnel) {
+      const allowedLocIds = new Set(scopedLocations.map((l) => l.id));
+      return stocks.filter((s) => allowedLocIds.has(s.location_id));
+    }
+    return stocks;
+  }, [isPersonnel, scopedLocations, stocks]);
+
+  const scopedTransactions = useMemo(() => {
+    if (isPersonnel) {
+      const allowedLocIds = new Set(scopedLocations.map((l) => l.id));
+      return transactions.filter((t) => {
+        const srcId = t.source_location_id ?? t.from_location_id;
+        const tgtId = t.target_location_id ?? t.to_location_id;
+        return allowedLocIds.has(srcId) || allowedLocIds.has(tgtId);
+      });
+    }
+    return transactions;
+  }, [isPersonnel, scopedLocations, transactions]);
 
   if (authLoading) {
     return (
@@ -174,28 +228,49 @@ export default function AtlasDepoApp() {
             </button>
           </form>
 
-          <div className="mt-6 pt-5 border-t border-slate-200">
-            <p className="text-xs font-medium text-slate-500 mb-2">Hızlı Test Hesabı Doldur:</p>
-            <div className="grid grid-cols-2 gap-2">
+          <div className="mt-6 pt-5 border-t border-slate-200 space-y-2">
+            <p className="text-xs font-medium text-slate-500">Hızlı Test Hesabı Doldur:</p>
+            <button
+              type="button"
+              onClick={() => {
+                setEmail('sorumlu@atlasdepo.com');
+                setPassword('Atlas123!');
+              }}
+              className="w-full text-xs py-2 px-3 rounded-lg border border-amber-300 bg-amber-50 hover:bg-amber-100 text-amber-900 font-bold"
+            >
+              Depo Sorumlusu (Tüm Depolar)
+            </button>
+
+            <div className="grid grid-cols-3 gap-2 pt-1">
               <button
                 type="button"
                 onClick={() => {
-                  setEmail('sorumlu@atlasdepo.com');
+                  setEmail('personel1@atlasdepo.com');
                   setPassword('Atlas123!');
                 }}
-                className="text-xs py-2 px-3 rounded-lg border border-slate-300 hover:bg-slate-50 text-slate-700 font-medium"
+                className="text-xs py-2 px-2 rounded-lg border border-slate-300 hover:bg-slate-50 text-slate-700 font-semibold"
               >
-                Depo Sorumlusu
+                Pamukkale Pers.
               </button>
               <button
                 type="button"
                 onClick={() => {
-                  setEmail('personel@atlasdepo.com');
+                  setEmail('personel2@atlasdepo.com');
                   setPassword('Atlas123!');
                 }}
-                className="text-xs py-2 px-3 rounded-lg border border-slate-300 hover:bg-slate-50 text-slate-700 font-medium"
+                className="text-xs py-2 px-2 rounded-lg border border-slate-300 hover:bg-slate-50 text-slate-700 font-semibold"
               >
-                Depo Personeli
+                Merkezefendi Pers.
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setEmail('personel3@atlasdepo.com');
+                  setPassword('Atlas123!');
+                }}
+                className="text-xs py-2 px-2 rounded-lg border border-slate-300 hover:bg-slate-50 text-slate-700 font-semibold"
+              >
+                Acıpayam Pers.
               </button>
             </div>
           </div>
@@ -216,9 +291,26 @@ export default function AtlasDepoApp() {
               <span className="uppercase font-semibold text-amber-300">
                 {isSupervisor ? 'Depo Sorumlusu' : 'Depo Personeli'}
               </span>
+              {isPersonnel && assignedWarehouse && (
+                <span className="ml-2 px-2 py-0.5 text-[11px] font-semibold bg-slate-800 border border-slate-700 rounded text-sky-300">
+                  {assignedWarehouseName}
+                </span>
+              )}
             </p>
           </div>
           <div className="flex items-center gap-2">
+            {isSupervisor && pendingOrders.length > 0 && (
+              <button
+                type="button"
+                onClick={() => {
+                  setOrderStartTab('SIPARIS_DURUMU');
+                  setActiveView('ORDERS');
+                }}
+                className="px-3 py-1.5 text-xs font-bold rounded-lg bg-purple-600 hover:bg-purple-700 text-white animate-pulse"
+              >
+                Bildirim: {pendingOrders.length} Onay Bekliyor
+              </button>
+            )}
             <button
               onClick={() => loadAllData(session.user.id)}
               className="px-3 py-1.5 text-xs font-medium rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700"
@@ -242,33 +334,63 @@ export default function AtlasDepoApp() {
           </div>
         )}
 
-        {/* DEPO SORUMLUSU İLK GİRİŞ EKRANI (2 SEÇENEK: İŞLEM YAP / RAPORLAR) */}
-        {isSupervisor && supervisorView === 'MENU' ? (
-          <div className="max-w-3xl mx-auto space-y-6 pt-4">
+        {/* DEPO SORUMLUSU İLK GİRİŞ EKRANI */}
+        {isSupervisor && activeView === 'MENU' ? (
+          <div className="max-w-5xl mx-auto space-y-6 pt-4">
+            {pendingOrders.length > 0 && (
+              <div className="bg-purple-50 border-2 border-purple-300 rounded-2xl p-5 shadow-sm flex flex-wrap items-center justify-between gap-4">
+                <div className="space-y-1">
+                  <div className="flex items-center gap-2">
+                    <span className="px-2.5 py-0.5 text-xs font-bold bg-purple-700 text-white rounded-full">
+                      Yeni Onay Bildirimi
+                    </span>
+                    <h3 className="text-base font-bold text-purple-950">
+                      {pendingOrders.length} Adet Personel Tedarik Siparişi Onayınızı Bekliyor
+                    </h3>
+                  </div>
+                  <p className="text-xs text-purple-800">
+                    {pendingOrders
+                      .map((o) => `${o.order_code} (${o.warehouse_name} - ${o.party_name})`)
+                      .join(' • ')}
+                  </p>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setOrderStartTab('SIPARIS_DURUMU');
+                    setActiveView('ORDERS');
+                  }}
+                  className="px-4 py-2.5 rounded-xl bg-purple-700 hover:bg-purple-800 text-white text-xs font-bold shadow-sm transition"
+                >
+                  Onay Ekranını Aç →
+                </button>
+              </div>
+            )}
+
             <div className="bg-white rounded-2xl p-6 shadow-sm border border-slate-200">
               <span className="inline-block px-3 py-1 text-xs font-semibold bg-amber-100 text-amber-800 rounded-full mb-2">
                 Depo Sorumlusu Kontrol Paneli
               </span>
               <h2 className="text-2xl font-bold text-slate-900">Hoş Geldiniz, Ne Yapmak İstersiniz?</h2>
               <p className="text-sm text-slate-500 mt-1">
-                Depo operasyonlarını yürütmek için <strong>İşlem Yap</strong> bölümünü, stok ve personel analizlerini incelemek için <strong>Raporlar</strong> bölümünü seçin.
+                Depo operasyonlarını yürütmek için <strong>Depo İşlemleri</strong> bölümünü, stok ve personel analizlerini incelemek için <strong>Raporlar</strong> bölümünü, müşteri ve tedarik siparişleri için <strong>Sipariş İşlemleri</strong> bölümünü seçin.
               </p>
             </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-5">
-              {/* 1. SEÇENEK: İŞLEM YAP */}
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-5">
               <button
                 type="button"
-                onClick={() => setSupervisorView('OPERATIONS')}
+                onClick={() => setActiveView('OPERATIONS')}
                 className="text-left bg-white hover:border-blue-600 hover:shadow-lg rounded-2xl p-6 shadow-sm border-2 border-slate-200 transition flex flex-col justify-between space-y-5"
               >
                 <div className="space-y-2">
                   <span className="inline-block px-3 py-1 text-xs font-bold bg-blue-100 text-blue-800 rounded-lg">
                     1. Seçenek
                   </span>
-                  <h3 className="text-2xl font-bold text-slate-900">İşlem Yap</h3>
+                  <h3 className="text-2xl font-bold text-slate-900">Depo İşlemleri</h3>
                   <p className="text-sm text-slate-600">
-                    Depo seçimi yapın, tekli veya çoklu ürün seçerek <strong>Stok Girişi, Stok Çıkışı, Depo/Raf Transferi, Sayım-Düzeltme</strong> ve <strong>Stok Sorgulama</strong> işlemlerini uygulayın.
+                    Depo seçimi yapın, tekli veya çoklu ürün seçerek <strong>Stok Girişi, Stok Çıkışı, Depo / Raf Transferi, Sayım-Düzeltme</strong> ve <strong>Stok Sorgulama</strong> işlemlerini uygulayın.
                   </p>
                 </div>
 
@@ -277,10 +399,9 @@ export default function AtlasDepoApp() {
                 </div>
               </button>
 
-              {/* 2. SEÇENEK: RAPORLAR */}
               <button
                 type="button"
-                onClick={() => setSupervisorView('REPORTS')}
+                onClick={() => setActiveView('REPORTS')}
                 className="text-left bg-white hover:border-slate-900 hover:shadow-lg rounded-2xl p-6 shadow-sm border-2 border-slate-200 transition flex flex-col justify-between space-y-5"
               >
                 <div className="space-y-2">
@@ -297,17 +418,123 @@ export default function AtlasDepoApp() {
                   Raporlar Ekranını Aç →
                 </div>
               </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  setOrderStartTab('MENU');
+                  setActiveView('ORDERS');
+                }}
+                className="text-left bg-white hover:border-emerald-600 hover:shadow-lg rounded-2xl p-6 shadow-sm border-2 border-slate-200 transition flex flex-col justify-between space-y-5"
+              >
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="inline-block px-3 py-1 text-xs font-bold bg-emerald-100 text-emerald-800 rounded-lg">
+                      3. Seçenek
+                    </span>
+                    {pendingOrders.length > 0 && (
+                      <span className="px-2.5 py-0.5 text-xs font-bold bg-purple-700 text-white rounded-full">
+                        {pendingOrders.length} Onay Bekliyor
+                      </span>
+                    )}
+                  </div>
+                  <h3 className="text-2xl font-bold text-slate-900">Sipariş İşlemleri</h3>
+                  <p className="text-sm text-slate-600">
+                    Müşterilerden <strong>Sipariş Al</strong>, tedarikçilere <strong>Sipariş Ver</strong> ve aktif siparişlerin <strong>Sipariş Durumu</strong> takibini yönetin.
+                  </p>
+                </div>
+
+                <div className="w-full py-3 text-center rounded-xl bg-emerald-600 text-white font-bold text-sm">
+                  Sipariş Ekranını Aç →
+                </div>
+              </button>
             </div>
           </div>
-        ) : isSupervisor && supervisorView === 'REPORTS' ? (
+        ) : /* DEPO PERSONELİ İLK GİRİŞ EKRANI */
+        isPersonnel && activeView === 'MENU' ? (
+          <div className="max-w-4xl mx-auto space-y-6 pt-4">
+            <div className="bg-white rounded-2xl p-6 shadow-sm border border-slate-200">
+              <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
+                <span className="inline-block px-3 py-1 text-xs font-semibold bg-sky-100 text-sky-800 rounded-full">
+                  Depo Personeli Operasyon Paneli
+                </span>
+                {assignedWarehouseName && (
+                  <span className="px-3 py-1 text-xs font-bold bg-slate-900 text-white rounded-full">
+                    {assignedWarehouseName}
+                  </span>
+                )}
+              </div>
+              <h2 className="text-2xl font-bold text-slate-900">Hoş Geldiniz, Ne Yapmak İstersiniz?</h2>
+              <p className="text-sm text-slate-500 mt-1">
+                <strong>{assignedWarehouseName}</strong> için stok işlemleri yapmak üzere <strong>Depo İşlemleri</strong> bölümünü, tedarik talebi oluşturmak ve sipariş durumunu güncellemek için <strong>Sipariş İşlemleri</strong> bölümünü seçin.
+              </p>
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
+              <button
+                type="button"
+                onClick={() => setActiveView('OPERATIONS')}
+                className="text-left bg-white hover:border-blue-600 hover:shadow-lg rounded-2xl p-6 shadow-sm border-2 border-slate-200 transition flex flex-col justify-between space-y-5"
+              >
+                <div className="space-y-2">
+                  <span className="inline-block px-3 py-1 text-xs font-bold bg-blue-100 text-blue-800 rounded-lg">
+                    1. Seçenek
+                  </span>
+                  <h3 className="text-2xl font-bold text-slate-900">Depo İşlemleri</h3>
+                  <p className="text-sm text-slate-600">
+                    <strong>{assignedWarehouseName}</strong> için stok girişi, stok çıkışı, depo / raf transferi, sayım-düzeltme ve stok sorgulama işlemlerini gerçekleştirin.
+                  </p>
+                </div>
+
+                <div className="w-full py-3 text-center rounded-xl bg-blue-600 text-white font-bold text-sm">
+                  İşlem Ekranını Aç →
+                </div>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  setOrderStartTab('MENU');
+                  setActiveView('ORDERS');
+                }}
+                className="text-left bg-white hover:border-emerald-600 hover:shadow-lg rounded-2xl p-6 shadow-sm border-2 border-slate-200 transition flex flex-col justify-between space-y-5"
+              >
+                <div className="space-y-2">
+                  <span className="inline-block px-3 py-1 text-xs font-bold bg-emerald-100 text-emerald-800 rounded-lg">
+                    2. Seçenek
+                  </span>
+                  <h3 className="text-2xl font-bold text-slate-900">Sipariş İşlemleri</h3>
+                  <p className="text-sm text-slate-600">
+                    <strong>Sipariş Ver</strong> ile sorumlunun onayına tedarik talebi gönderin ve <strong>Sipariş Durumu</strong> ekranından sipariş durumlarını güncelleyin.
+                  </p>
+                </div>
+
+                <div className="w-full py-3 text-center rounded-xl bg-emerald-600 text-white font-bold text-sm">
+                  Sipariş Ekranını Aç →
+                </div>
+              </button>
+            </div>
+          </div>
+        ) : isSupervisor && activeView === 'REPORTS' ? (
           <ReportsDashboard
             locations={locations}
             products={products}
             stocks={stocks}
             transactions={transactions}
             profiles={profiles}
-            onBack={() => setSupervisorView('MENU')}
+            onBack={() => setActiveView('MENU')}
             onRefresh={() => loadAllData(session.user.id)}
+          />
+        ) : activeView === 'ORDERS' ? (
+          <OrderWorkflow
+            session={session}
+            profile={profile}
+            locations={scopedLocations}
+            products={products}
+            stocks={scopedStocks}
+            initialSubView={orderStartTab}
+            onReloadData={() => loadAllData(session.user.id)}
+            onBackToMenu={() => setActiveView('MENU')}
           />
         ) : (
           <StockWorkflow
@@ -315,11 +542,11 @@ export default function AtlasDepoApp() {
             profile={profile}
             locations={locations}
             products={products}
-            stocks={stocks}
-            transactions={transactions}
+            stocks={scopedStocks}
+            transactions={scopedTransactions}
             dataLoading={dataLoading}
-            onReloadData={loadAllData}
-            onBackToMenu={isSupervisor ? () => setSupervisorView('MENU') : null}
+            onReloadData={() => loadAllData(session.user.id)}
+            onBackToMenu={() => setActiveView('MENU')}
           />
         )}
       </main>
