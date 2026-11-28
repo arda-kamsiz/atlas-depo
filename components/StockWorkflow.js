@@ -406,39 +406,18 @@ export default function StockWorkflow({
           });
           await supabase.from('stock_transactions').insert(txRow);
         } else if (activeOperation === 'TRANSFER') {
-          const newSrcQty = prevSrcQty - qty;
-          const { error: srcErr } = await supabase
-            .from('stocks')
-            .update({ quantity: newSrcQty })
-            .eq('product_id', item.productId)
-            .eq('location_id', srcLocIdNum);
-          if (srcErr) throw srcErr;
+          const { data: transferRes, error: transferErr } = await supabase.rpc(
+            'execute_stock_transfer',
+            {
+              p_product_id: item.productId,
+              p_source_location_id: srcLocIdNum,
+              p_target_location_id: tgtLocIdNum,
+              p_quantity: qty,
+            }
+          );
+          if (transferErr) throw transferErr;
 
-          // Hedef raf başka bir depoda olabileceği için hedef hücreyi doğrudan veritabanından kontrol et
-          const { data: tgtRowData, error: tgtFetchErr } = await supabase
-            .from('stocks')
-            .select('quantity')
-            .eq('product_id', item.productId)
-            .eq('location_id', tgtLocIdNum)
-            .maybeSingle();
-          if (tgtFetchErr) throw tgtFetchErr;
-
-          const prevTgtQty = Number(tgtRowData?.quantity || 0);
-          const newTgtQty = prevTgtQty + qty;
-
-          if (tgtRowData) {
-            const { error: tgtErr } = await supabase
-              .from('stocks')
-              .update({ quantity: newTgtQty })
-              .eq('product_id', item.productId)
-              .eq('location_id', tgtLocIdNum);
-            if (tgtErr) throw tgtErr;
-          } else {
-            const { error: tgtErr } = await supabase
-              .from('stocks')
-              .insert({ product_id: item.productId, location_id: tgtLocIdNum, quantity: newTgtQty });
-            if (tgtErr) throw tgtErr;
-          }
+          const newSrcQty = Number(transferRes?.new_src_qty ?? prevSrcQty - qty);
 
           const txRow = buildTransactionRow({
             txType: 'TRANSFER',
@@ -450,7 +429,8 @@ export default function StockWorkflow({
             newQty: newSrcQty,
             txNote: note.trim(),
           });
-          await supabase.from('stock_transactions').insert(txRow);
+          const { error: txErr } = await supabase.from('stock_transactions').insert(txRow);
+          if (txErr) throw txErr;
         } else if (activeOperation === 'SAYIM') {
           const diff = qty - prevSrcQty;
           const existingRow = stocks.find(
