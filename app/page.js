@@ -5,12 +5,22 @@ import { supabase } from '@/lib/supabase';
 import StockWorkflow from '@/components/StockWorkflow';
 import ReportsDashboard from '@/components/ReportsDashboard';
 import OrderWorkflow from '@/components/OrderWorkflow';
+import PersonnelWorkflow from '@/components/PersonnelWorkflow';
 
 const WAREHOUSE_NAMES = {
   'DEPO-1': 'Pamukkale Depo',
   'DEPO-2': 'Merkezefendi Depo',
   'DEPO-3': 'Acıpayam Depo',
 };
+
+function getRoleDisplayName(role) {
+  const r = (role || '').toLowerCase();
+  if (r === 'yonetici') return 'Yönetici';
+  if (r === 'sorumlu') return 'Depo Sorumlusu';
+  if (r === 'sef') return 'Depo Şefi';
+  if (r === 'personel') return 'Depo Personeli';
+  return role || 'Çalışan';
+}
 
 export default function AtlasDepoApp() {
   const [session, setSession] = useState(null);
@@ -33,7 +43,7 @@ export default function AtlasDepoApp() {
   const [dataLoading, setDataLoading] = useState(false);
   const [dataError, setDataError] = useState('');
 
-  // Ana menü durumu: 'MENU' | 'OPERATIONS' | 'REPORTS' | 'ORDERS'
+  // Ana menü durumu: 'MENU' | 'OPERATIONS' | 'REPORTS' | 'ORDERS' | 'PERSONNEL'
   const [activeView, setActiveView] = useState('MENU');
   const [orderStartTab, setOrderStartTab] = useState('MENU');
 
@@ -130,31 +140,40 @@ export default function AtlasDepoApp() {
     await supabase.auth.signOut();
   }
 
+  const isManager = profile?.role === 'yonetici';
   const isSupervisor = profile?.role === 'sorumlu';
-  const isPersonnel = profile?.role === 'personel';
-  const assignedWarehouse = isPersonnel ? profile?.assigned_warehouse || '' : '';
+  const hasFullAccess = isSupervisor || isManager;
+  const isStaff = !hasFullAccess && Boolean(profile);
+  const assignedWarehouse = isStaff ? profile?.assigned_warehouse || '' : '';
   const assignedWarehouseName = WAREHOUSE_NAMES[assignedWarehouse] || assignedWarehouse;
 
-  // Personel için kendi deposunun lokasyon, stok ve hareket verileri
+  // Alt bileşenlere uyumlu rol profili ilet
+  const effectiveProfile = useMemo(() => {
+    if (!profile) return null;
+    if (hasFullAccess) {
+      return { ...profile, role: 'sorumlu' };
+    }
+    return { ...profile, role: 'personel' };
+  }, [profile, hasFullAccess]);
+
+  // Belirli bir depoya atanmış çalışanlar için veriyi o depoyla sınırla
   const scopedLocations = useMemo(() => {
-    if (isPersonnel) {
-      return assignedWarehouse
-        ? locations.filter((l) => l.warehouse_code === assignedWarehouse)
-        : [];
+    if (isStaff && assignedWarehouse) {
+      return locations.filter((l) => l.warehouse_code === assignedWarehouse);
     }
     return locations;
-  }, [isPersonnel, assignedWarehouse, locations]);
+  }, [isStaff, assignedWarehouse, locations]);
 
   const scopedStocks = useMemo(() => {
-    if (isPersonnel) {
+    if (isStaff && assignedWarehouse) {
       const allowedLocIds = new Set(scopedLocations.map((l) => l.id));
       return stocks.filter((s) => allowedLocIds.has(s.location_id));
     }
     return stocks;
-  }, [isPersonnel, scopedLocations, stocks]);
+  }, [isStaff, assignedWarehouse, scopedLocations, stocks]);
 
   const scopedTransactions = useMemo(() => {
-    if (isPersonnel) {
+    if (isStaff && assignedWarehouse) {
       const allowedLocIds = new Set(scopedLocations.map((l) => l.id));
       return transactions.filter((t) => {
         const srcId = t.source_location_id ?? t.from_location_id;
@@ -163,7 +182,7 @@ export default function AtlasDepoApp() {
       });
     }
     return transactions;
-  }, [isPersonnel, scopedLocations, transactions]);
+  }, [isStaff, assignedWarehouse, scopedLocations, transactions]);
 
   if (authLoading) {
     return (
@@ -230,16 +249,30 @@ export default function AtlasDepoApp() {
 
           <div className="mt-6 pt-5 border-t border-slate-200 space-y-2">
             <p className="text-xs font-medium text-slate-500">Hızlı Test Hesabı Doldur:</p>
-            <button
-              type="button"
-              onClick={() => {
-                setEmail('sorumlu@atlasdepo.com');
-                setPassword('Atlas123!');
-              }}
-              className="w-full text-xs py-2 px-3 rounded-lg border border-amber-300 bg-amber-50 hover:bg-amber-100 text-amber-900 font-bold"
-            >
-              Depo Sorumlusu (Tüm Depolar)
-            </button>
+
+            <div className="grid grid-cols-2 gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  setEmail('yonetici@atlasdepo.com');
+                  setPassword('Atlas123!');
+                }}
+                className="text-xs py-2 px-2.5 rounded-lg border border-indigo-300 bg-indigo-50 hover:bg-indigo-100 text-indigo-900 font-bold"
+              >
+                Sistem Yöneticisi
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  setEmail('sorumlu@atlasdepo.com');
+                  setPassword('Atlas123!');
+                }}
+                className="text-xs py-2 px-2.5 rounded-lg border border-amber-300 bg-amber-50 hover:bg-amber-100 text-amber-900 font-bold"
+              >
+                Depo Sorumlusu
+              </button>
+            </div>
 
             <div className="grid grid-cols-3 gap-2 pt-1">
               <button
@@ -289,9 +322,9 @@ export default function AtlasDepoApp() {
             <p className="text-xs text-slate-300">
               {profile?.full_name || session.user.email} •{' '}
               <span className="uppercase font-semibold text-amber-300">
-                {isSupervisor ? 'Depo Sorumlusu' : 'Depo Personeli'}
+                {getRoleDisplayName(profile?.role)}
               </span>
-              {isPersonnel && assignedWarehouse && (
+              {isStaff && assignedWarehouse && (
                 <span className="ml-2 px-2 py-0.5 text-[11px] font-semibold bg-slate-800 border border-slate-700 rounded text-sky-300">
                   {assignedWarehouseName}
                 </span>
@@ -299,7 +332,7 @@ export default function AtlasDepoApp() {
             </p>
           </div>
           <div className="flex items-center gap-2">
-            {isSupervisor && pendingOrders.length > 0 && (
+            {hasFullAccess && pendingOrders.length > 0 && (
               <button
                 type="button"
                 onClick={() => {
@@ -334,9 +367,9 @@ export default function AtlasDepoApp() {
           </div>
         )}
 
-        {/* DEPO SORUMLUSU İLK GİRİŞ EKRANI */}
-        {isSupervisor && activeView === 'MENU' ? (
-          <div className="max-w-5xl mx-auto space-y-6 pt-4">
+        {/* YÖNETİCİ VE DEPO SORUMLUSU İLK GİRİŞ EKRANI */}
+        {hasFullAccess && activeView === 'MENU' ? (
+          <div className="max-w-6xl mx-auto space-y-6 pt-4">
             {pendingOrders.length > 0 && (
               <div className="bg-purple-50 border-2 border-purple-300 rounded-2xl p-5 shadow-sm flex flex-wrap items-center justify-between gap-4">
                 <div className="space-y-1">
@@ -369,16 +402,33 @@ export default function AtlasDepoApp() {
             )}
 
             <div className="bg-white rounded-2xl p-6 shadow-sm border border-slate-200">
-              <span className="inline-block px-3 py-1 text-xs font-semibold bg-amber-100 text-amber-800 rounded-full mb-2">
-                Depo Sorumlusu Kontrol Paneli
+              <span
+                className={`inline-block px-3 py-1 text-xs font-semibold rounded-full mb-2 ${
+                  isManager
+                    ? 'bg-indigo-100 text-indigo-800'
+                    : 'bg-amber-100 text-amber-800'
+                }`}
+              >
+                {isManager ? 'Yönetici Kontrol Paneli' : 'Depo Sorumlusu Kontrol Paneli'}
               </span>
               <h2 className="text-2xl font-bold text-slate-900">Hoş Geldiniz, Ne Yapmak İstersiniz?</h2>
               <p className="text-sm text-slate-500 mt-1">
-                Depo operasyonlarını yürütmek için <strong>Depo İşlemleri</strong> bölümünü, stok ve personel analizlerini incelemek için <strong>Raporlar</strong> bölümünü, müşteri ve tedarik siparişleri için <strong>Sipariş İşlemleri</strong> bölümünü seçin.
+                Depo operasyonlarını yürütmek için <strong>Depo İşlemleri</strong> bölümünü, stok ve personel analizlerini incelemek için <strong>Raporlar</strong> bölümünü, müşteri ve tedarik siparişleri için <strong>Sipariş İşlemleri</strong> bölümünü
+                {isManager ? (
+                  <>
+                    , çalışan ekleme ve yönetimi için <strong>Personel</strong> bölümünü seçin.
+                  </>
+                ) : (
+                  ' seçin.'
+                )}
               </p>
             </div>
 
-            <div className="grid grid-cols-1 md:grid-cols-3 gap-5">
+            <div
+              className={`grid grid-cols-1 gap-5 ${
+                isManager ? 'md:grid-cols-2 lg:grid-cols-4' : 'md:grid-cols-3'
+              }`}
+            >
               <button
                 type="button"
                 onClick={() => setActiveView('OPERATIONS')}
@@ -448,15 +498,37 @@ export default function AtlasDepoApp() {
                   Sipariş Ekranını Aç →
                 </div>
               </button>
+
+              {isManager && (
+                <button
+                  type="button"
+                  onClick={() => setActiveView('PERSONNEL')}
+                  className="text-left bg-white hover:border-indigo-600 hover:shadow-lg rounded-2xl p-6 shadow-sm border-2 border-slate-200 transition flex flex-col justify-between space-y-5"
+                >
+                  <div className="space-y-2">
+                    <span className="inline-block px-3 py-1 text-xs font-bold bg-indigo-100 text-indigo-800 rounded-lg">
+                      4. Seçenek
+                    </span>
+                    <h3 className="text-2xl font-bold text-slate-900">Personel</h3>
+                    <p className="text-sm text-slate-600">
+                      Sisteme <strong>Personel Ekle</strong> (Sorumlu, Şef, Personel ve yeni roller), <strong>Personel Çıkar</strong> ve <strong>Personel Bilgileri</strong> ekranından çalışan detaylarını sorgula.
+                    </p>
+                  </div>
+
+                  <div className="w-full py-3 text-center rounded-xl bg-indigo-600 text-white font-bold text-sm">
+                    Personel Ekranını Aç →
+                  </div>
+                </button>
+              )}
             </div>
           </div>
-        ) : /* DEPO PERSONELİ İLK GİRİŞ EKRANI */
-        isPersonnel && activeView === 'MENU' ? (
+        ) : /* DEPO PERSONELİ, ŞEF VE DİĞER ÇALIŞANLARIN GİRİŞ EKRANI */
+        isStaff && activeView === 'MENU' ? (
           <div className="max-w-4xl mx-auto space-y-6 pt-4">
             <div className="bg-white rounded-2xl p-6 shadow-sm border border-slate-200">
               <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
                 <span className="inline-block px-3 py-1 text-xs font-semibold bg-sky-100 text-sky-800 rounded-full">
-                  Depo Personeli Operasyon Paneli
+                  {getRoleDisplayName(profile?.role)} Operasyon Paneli
                 </span>
                 {assignedWarehouseName && (
                   <span className="px-3 py-1 text-xs font-bold bg-slate-900 text-white rounded-full">
@@ -466,7 +538,7 @@ export default function AtlasDepoApp() {
               </div>
               <h2 className="text-2xl font-bold text-slate-900">Hoş Geldiniz, Ne Yapmak İstersiniz?</h2>
               <p className="text-sm text-slate-500 mt-1">
-                <strong>{assignedWarehouseName}</strong> için stok işlemleri yapmak üzere <strong>Depo İşlemleri</strong> bölümünü, tedarik talebi oluşturmak ve sipariş durumunu güncellemek için <strong>Sipariş İşlemleri</strong> bölümünü seçin.
+                <strong>{assignedWarehouseName || 'Tüm Depolar'}</strong> için stok işlemleri yapmak üzere <strong>Depo İşlemleri</strong> bölümünü, tedarik talebi oluşturmak ve sipariş durumunu güncellemek için <strong>Sipariş İşlemleri</strong> bölümünü seçin.
               </p>
             </div>
 
@@ -482,7 +554,7 @@ export default function AtlasDepoApp() {
                   </span>
                   <h3 className="text-2xl font-bold text-slate-900">Depo İşlemleri</h3>
                   <p className="text-sm text-slate-600">
-                    <strong>{assignedWarehouseName}</strong> için stok girişi, stok çıkışı, depo / raf transferi, sayım-düzeltme ve stok sorgulama işlemlerini gerçekleştirin.
+                    <strong>{assignedWarehouseName || 'Depolar'}</strong> için stok girişi, stok çıkışı, depo / raf transferi, sayım-düzeltme ve stok sorgulama işlemlerini gerçekleştirin.
                   </p>
                 </div>
 
@@ -515,7 +587,7 @@ export default function AtlasDepoApp() {
               </button>
             </div>
           </div>
-        ) : isSupervisor && activeView === 'REPORTS' ? (
+        ) : hasFullAccess && activeView === 'REPORTS' ? (
           <ReportsDashboard
             locations={locations}
             products={products}
@@ -525,10 +597,17 @@ export default function AtlasDepoApp() {
             onBack={() => setActiveView('MENU')}
             onRefresh={() => loadAllData(session.user.id)}
           />
+        ) : isManager && activeView === 'PERSONNEL' ? (
+          <PersonnelWorkflow
+            profiles={profiles}
+            transactions={transactions}
+            onReloadData={() => loadAllData(session.user.id)}
+            onBackToMenu={() => setActiveView('MENU')}
+          />
         ) : activeView === 'ORDERS' ? (
           <OrderWorkflow
             session={session}
-            profile={profile}
+            profile={effectiveProfile}
             locations={scopedLocations}
             products={products}
             stocks={scopedStocks}
@@ -539,7 +618,7 @@ export default function AtlasDepoApp() {
         ) : (
           <StockWorkflow
             session={session}
-            profile={profile}
+            profile={effectiveProfile}
             locations={locations}
             products={products}
             stocks={scopedStocks}
