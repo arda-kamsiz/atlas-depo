@@ -60,7 +60,12 @@ export default function StockWorkflow({
   const [queryShelfFilter, setQueryShelfFilter] = useState('ALL');
   const [queryOnlyCritical, setQueryOnlyCritical] = useState(false);
 
+  // Barkod okuyucu ve sonuç pencereleri
   const [scannerTarget, setScannerTarget] = useState(null);
+  const [lastScannerMode, setLastScannerMode] = useState('OPERATION');
+  const [scannedProductModal, setScannedProductModal] = useState(null);
+  const [modalQuantity, setModalQuantity] = useState('1');
+  const [notFoundBarcodeModal, setNotFoundBarcodeModal] = useState(null);
   const [scanAlert, setScanAlert] = useState(null);
 
   const [submitting, setSubmitting] = useState(false);
@@ -228,20 +233,29 @@ export default function StockWorkflow({
     warehouseTotalStockMap,
   ]);
 
-  function handleAddProduct(productId, incrementIfExists = false) {
+  function handleAddProduct(productId, customQty = null) {
     setFeedback(null);
     setSelectedItems((prev) => {
       const existing = prev.find((i) => i.productId === productId);
+      const parsedCustom = customQty !== null ? Number(customQty) : null;
+
       if (existing) {
-        if (!incrementIfExists || activeOperation === 'SAYIM') return prev;
+        if (parsedCustom === null || Number.isNaN(parsedCustom)) return prev;
+        const nextQty =
+          activeOperation === 'SAYIM'
+            ? parsedCustom
+            : (Number(existing.quantity) || 0) + parsedCustom;
         return prev.map((i) =>
-          i.productId === productId
-            ? { ...i, quantity: String((Number(i.quantity) || 0) + 1) }
-            : i
+          i.productId === productId ? { ...i, quantity: String(nextQty) } : i
         );
       }
+
       const defaultQty =
-        activeOperation === 'SAYIM' ? String(shelfStockMap.get(productId) ?? 0) : '1';
+        parsedCustom !== null && !Number.isNaN(parsedCustom)
+          ? String(parsedCustom)
+          : activeOperation === 'SAYIM'
+          ? String(shelfStockMap.get(productId) ?? 0)
+          : '1';
       return [...prev, { productId, quantity: defaultQty }];
     });
   }
@@ -260,45 +274,43 @@ export default function StockWorkflow({
     const cleanCode = (code || '').trim();
     if (!cleanCode) return;
 
+    setLastScannerMode(mode || 'OPERATION');
     const matched = findProductByCode(cleanCode);
 
-    if (mode === 'QUERY') {
-      if (matched) {
-        setQuerySearch(matched.sku);
-        setScanAlert({
-          type: 'success',
-          code: cleanCode,
-          text: `Barkod okundu: [${matched.sku}] ${matched.name} filtrelendi.`,
-        });
-      } else {
-        setQuerySearch(cleanCode);
-        setScanAlert({
-          type: 'warning',
-          code: cleanCode,
-          text: `"${cleanCode}" barkodu okundu ancak sistemde bu barkoda kayıtlı ürün bulunamadı.`,
-        });
-      }
+    if (!matched) {
+      setNotFoundBarcodeModal(cleanCode);
       return;
     }
 
-    if (matched) {
-      setSelectedCategory('ALL');
-      setProductSearch('');
-      handleAddProduct(matched.id, true);
-      setScanAlert({
-        type: 'success',
-        code: cleanCode,
-        text: `Barkod okundu: [${matched.sku}] ${matched.name} işlem listesine eklendi.`,
-      });
-    } else {
-      setSelectedCategory('ALL');
-      setProductSearch(cleanCode);
-      setScanAlert({
-        type: 'warning',
-        code: cleanCode,
-        text: `"${cleanCode}" barkodu okundu ancak sistemde bu barkoda kayıtlı ürün bulunamadı.`,
-      });
+    if (mode === 'QUERY') {
+      setQuerySearch(matched.sku);
+      setScannedProductModal({ product: matched, scannedCode: cleanCode, isQueryMode: true });
+      return;
     }
+
+    const initialQty =
+      activeOperation === 'SAYIM' ? String(shelfStockMap.get(matched.id) ?? 0) : '1';
+    setModalQuantity(initialQty);
+    setScannedProductModal({ product: matched, scannedCode: cleanCode, isQueryMode: false });
+  }
+
+  function handleConfirmModalAdd() {
+    if (!scannedProductModal?.product) return;
+    const prod = scannedProductModal.product;
+    const qtyNum = Number(modalQuantity);
+
+    if (Number.isNaN(qtyNum) || (activeOperation === 'SAYIM' ? qtyNum < 0 : qtyNum <= 0)) {
+      return;
+    }
+
+    handleAddProduct(prod.id, qtyNum);
+    setSelectedCategory('ALL');
+    setProductSearch('');
+    setScanAlert({
+      type: 'success',
+      text: `[${prod.sku}] ${prod.name} (${qtyNum} ${prod.unit}) işlem listesine eklendi.`,
+    });
+    setScannedProductModal(null);
   }
 
   function buildTransactionRow({
@@ -549,6 +561,7 @@ export default function StockWorkflow({
 
   return (
     <div className="space-y-5">
+      {/* 1. KAMERA BARKOD OKUYUCU PENCERESİ */}
       <BarcodeScannerModal
         isOpen={scannerTarget !== null}
         onClose={() => setScannerTarget(null)}
@@ -559,6 +572,207 @@ export default function StockWorkflow({
             : 'Ürün Seçimi • Barkod Okut'
         }
       />
+
+      {/* 2. SİSTEMDE OLMAYAN ÜRÜN UYARI PENCERESİ */}
+      {notFoundBarcodeModal !== null && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/80 px-4">
+          <div className="w-full max-w-md bg-white rounded-2xl shadow-2xl border-2 border-red-300 overflow-hidden">
+            <div className="px-5 py-4 bg-red-600 text-white flex items-center justify-between">
+              <h3 className="text-base font-bold">Sistemde Böyle Bir Ürün Yok</h3>
+              <button
+                type="button"
+                onClick={() => setNotFoundBarcodeModal(null)}
+                className="px-2.5 py-1 rounded-lg bg-red-700 hover:bg-red-800 text-xs font-bold"
+              >
+                ✕
+              </button>
+            </div>
+
+            <div className="p-5 space-y-4">
+              <div className="p-3.5 rounded-xl bg-red-50 border border-red-200 space-y-1">
+                <div className="text-xs font-semibold text-red-700">Okunan Barkod Numarası:</div>
+                <div className="font-mono text-base font-bold text-red-950 break-all">
+                  {notFoundBarcodeModal}
+                </div>
+              </div>
+
+              <p className="text-xs sm:text-sm text-slate-600">
+                Bu barkoda ait sistemde tanımlı bir ürün bulunamadı. Yalnızca sistemde kayıtlı ürün barkodları veya SKU kodları ile işlem yapılabilir.
+              </p>
+
+              <div className="flex items-center justify-end gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setNotFoundBarcodeModal(null);
+                    setScannerTarget(lastScannerMode);
+                  }}
+                  className="px-4 py-2 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 text-slate-800 text-xs sm:text-sm font-bold"
+                >
+                  Tekrar Okut
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setNotFoundBarcodeModal(null)}
+                  className="px-5 py-2 rounded-xl bg-red-600 hover:bg-red-700 text-white text-xs sm:text-sm font-bold shadow-sm"
+                >
+                  Tamam
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* 3. BARKODU OKUNAN ÜRÜN BİLGİLERİ VE MİKTAR SEÇİM PENCERESİ */}
+      {scannedProductModal?.product && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/80 px-4">
+          <div className="w-full max-w-md bg-white rounded-2xl shadow-2xl border-2 border-blue-400 overflow-hidden">
+            <div className="px-5 py-4 bg-slate-900 text-white flex items-center justify-between">
+              <div>
+                <span className="inline-block px-2 py-0.5 text-[11px] font-mono font-bold bg-emerald-500 text-slate-950 rounded mb-1">
+                  Barkod Eşleşti • {scannedProductModal.product.sku}
+                </span>
+                <h3 className="text-base font-bold">
+                  {scannedProductModal.isQueryMode
+                    ? 'Ürün Stok Bilgileri'
+                    : 'Ürün Bilgileri ve Miktar Seçimi'}
+                </h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setScannedProductModal(null)}
+                className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs font-bold text-slate-200"
+              >
+                ✕
+              </button>
+            </div>
+
+            <div className="p-5 space-y-4">
+              <div className="p-4 rounded-xl bg-slate-50 border border-slate-200 space-y-2.5">
+                <div>
+                  <div className="text-[11px] font-semibold uppercase text-slate-500">Ürün Adı</div>
+                  <div className="text-base font-bold text-slate-900">
+                    {scannedProductModal.product.name}
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-2 gap-2.5 text-xs pt-1 border-t border-slate-200">
+                  <div>
+                    <span className="text-slate-500 block">SKU / Barkod</span>
+                    <span className="font-mono font-bold text-slate-900">
+                      {scannedProductModal.product.sku}
+                      {scannedProductModal.product.barcode
+                        ? ` / ${scannedProductModal.product.barcode}`
+                        : ''}
+                    </span>
+                  </div>
+                  <div>
+                    <span className="text-slate-500 block">Marka / Kategori</span>
+                    <span className="font-bold text-slate-900">
+                      {scannedProductModal.product.brand} • {scannedProductModal.product.category}
+                    </span>
+                  </div>
+                  <div>
+                    <span className="text-slate-500 block">Seçili Raf Stoğu</span>
+                    <span className="font-bold text-blue-700">
+                      {shelfStockMap.get(scannedProductModal.product.id) ?? 0}{' '}
+                      {scannedProductModal.product.unit}
+                    </span>
+                  </div>
+                  <div>
+                    <span className="text-slate-500 block">Depo Toplam Stoğu</span>
+                    <span className="font-bold text-slate-900">
+                      {warehouseTotalStockMap.get(scannedProductModal.product.id) ?? 0}{' '}
+                      {scannedProductModal.product.unit}
+                    </span>
+                  </div>
+                </div>
+              </div>
+
+              {!scannedProductModal.isQueryMode ? (
+                <>
+                  <div className="space-y-2">
+                    <label className="block text-xs font-bold text-slate-700">
+                      {activeOperation === 'SAYIM'
+                        ? `Sayılan Miktar (${scannedProductModal.product.unit})`
+                        : `İşlem Miktarı (${scannedProductModal.product.unit})`}
+                    </label>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const minVal = activeOperation === 'SAYIM' ? 0 : 1;
+                          const next = Math.max(minVal, (Number(modalQuantity) || 0) - 1);
+                          setModalQuantity(String(next));
+                        }}
+                        className="w-11 h-11 rounded-xl bg-slate-200 hover:bg-slate-300 font-bold text-lg text-slate-900"
+                      >
+                        -
+                      </button>
+                      <input
+                        type="number"
+                        min={activeOperation === 'SAYIM' ? '0' : '1'}
+                        value={modalQuantity}
+                        onChange={(e) => setModalQuantity(e.target.value)}
+                        autoFocus
+                        className="flex-1 h-11 rounded-xl border-2 border-blue-500 px-3 text-center text-lg font-bold text-slate-900 focus:outline-none"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const next = (Number(modalQuantity) || 0) + 1;
+                          setModalQuantity(String(next));
+                        }}
+                        className="w-11 h-11 rounded-xl bg-slate-200 hover:bg-slate-300 font-bold text-lg text-slate-900"
+                      >
+                        +
+                      </button>
+                    </div>
+                  </div>
+
+                  {(activeOperation === 'CIKIS' || activeOperation === 'TRANSFER') &&
+                    Number(modalQuantity) >
+                      (shelfStockMap.get(scannedProductModal.product.id) ?? 0) && (
+                      <div className="p-2.5 rounded-lg bg-red-50 border border-red-200 text-xs font-semibold text-red-700">
+                        Uyarı: Girilen miktar seçili raftaki mevcut stoktan (
+                        {shelfStockMap.get(scannedProductModal.product.id) ?? 0}{' '}
+                        {scannedProductModal.product.unit}) fazla.
+                      </div>
+                    )}
+
+                  <div className="flex items-center justify-end gap-2 pt-1">
+                    <button
+                      type="button"
+                      onClick={() => setScannedProductModal(null)}
+                      className="px-4 py-2.5 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 text-slate-700 text-xs sm:text-sm font-bold"
+                    >
+                      İptal
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleConfirmModalAdd}
+                      className="px-6 py-2.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs sm:text-sm font-bold shadow-sm"
+                    >
+                      Ekle
+                    </button>
+                  </div>
+                </>
+              ) : (
+                <div className="flex items-center justify-end gap-2 pt-1">
+                  <button
+                    type="button"
+                    onClick={() => setScannedProductModal(null)}
+                    className="px-5 py-2.5 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs sm:text-sm font-bold"
+                  >
+                    Tabloda Gör
+                  </button>
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* ÜST NAVİGASYON */}
       <div className="flex flex-wrap items-center justify-between gap-2">
@@ -649,35 +863,16 @@ export default function StockWorkflow({
         </div>
       </div>
 
-      {/* BARKOD OKUMA SONUÇ BİLDİRİMİ (ÜSTTE GÖRÜNÜR) */}
+      {/* BARKOD EKLEME ONAY BİLDİRİMİ */}
       {scanAlert && (
-        <div
-          className={`p-4 rounded-xl border-2 flex flex-wrap items-center justify-between gap-3 text-xs sm:text-sm font-semibold shadow-sm ${
-            scanAlert.type === 'success'
-              ? 'bg-emerald-50 border-emerald-400 text-emerald-900'
-              : 'bg-amber-50 border-amber-400 text-amber-950'
-          }`}
-        >
-          <div>
-            <span>{scanAlert.text}</span>
-            {scanAlert.type === 'warning' && (
-              <span className="block text-xs font-normal text-amber-800 mt-0.5">
-                Not: Sistemde yalnızca tanımlı SKU kodlarına (örn. KHV001) veya barkod alanına kayıtlı ürünlere işlem yapılabilir.
-              </span>
-            )}
-          </div>
+        <div className="p-3.5 rounded-xl border border-emerald-400 bg-emerald-50 text-emerald-900 flex items-center justify-between gap-3 text-xs sm:text-sm font-semibold">
+          <span>{scanAlert.text}</span>
           <button
             type="button"
-            onClick={() => {
-              setScanAlert(null);
-              if (scanAlert.type === 'warning') {
-                setProductSearch('');
-                setQuerySearch('');
-              }
-            }}
-            className="px-3 py-1.5 rounded-lg bg-white border border-slate-300 hover:bg-slate-50 text-slate-800 text-xs font-bold"
+            onClick={() => setScanAlert(null)}
+            className="px-2.5 py-1 rounded-lg bg-white border border-emerald-300 text-xs font-bold text-emerald-800"
           >
-            Temizle ✕
+            ✕
           </button>
         </div>
       )}
@@ -898,7 +1093,7 @@ export default function StockWorkflow({
               <div>
                 <h3 className="text-base font-bold text-slate-900">Ürün Seçimi</h3>
                 <p className="text-xs text-slate-500">
-                  Ürün arayın veya <strong>Barkod Okut</strong> ile kameradan / barkod okuyucudan doğrudan listeye ekleyin.
+                  Ürün arayın veya <strong>Barkod Okut</strong> ile ürünü bulup açılan pencereden miktar seçerek listeye ekleyin.
                 </p>
               </div>
               {selectedItems.length > 0 && (
