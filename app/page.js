@@ -6,6 +6,7 @@ import StockWorkflow from '@/components/StockWorkflow';
 import ReportsDashboard from '@/components/ReportsDashboard';
 import OrderWorkflow from '@/components/OrderWorkflow';
 import PersonnelWorkflow from '@/components/PersonnelWorkflow';
+import BarcodeGeneratorWorkflow from '@/components/BarcodeGeneratorWorkflow';
 
 const WAREHOUSE_NAMES = {
   'DEPO-1': 'Pamukkale Depo',
@@ -306,8 +307,8 @@ export default function AtlasDepoApp() {
   }
 
   return (
-    <div className="min-h-screen bg-slate-100 text-slate-900">
-      <header className="bg-slate-900 text-white sticky top-0 z-20 shadow">
+    <div className="min-h-screen bg-slate-100 text-slate-900 print:bg-white">
+      <header className="bg-slate-900 text-white sticky top-0 z-20 shadow print:hidden">
         <div className="max-w-6xl mx-auto px-4 py-3 flex flex-wrap items-center justify-between gap-3">
           <div>
             <h1 className="text-lg font-bold tracking-tight">Atlas Depo Takip</h1>
@@ -352,9 +353,9 @@ export default function AtlasDepoApp() {
         </div>
       </header>
 
-      <main className="max-w-6xl mx-auto px-4 py-6">
+      <main className="max-w-6xl mx-auto px-4 py-6 print:max-w-none print:p-0">
         {dataError && (
-          <div className="mb-5 p-4 rounded-xl bg-red-50 border border-red-300 text-sm text-red-800 font-medium">
+          <div className="mb-5 p-4 rounded-xl bg-red-50 border border-red-300 text-sm text-red-800 font-medium print:hidden">
             {dataError}
           </div>
         )}
@@ -407,7 +408,7 @@ export default function AtlasDepoApp() {
                 Depo operasyonlarını yürütmek için <strong>Depo İşlemleri</strong> bölümünü, stok ve personel analizlerini incelemek için <strong>Raporlar</strong> bölümünü, müşteri ve tedarik siparişleri için <strong>Sipariş İşlemleri</strong> bölümünü
                 {isManager ? (
                   <>
-                    , çalışan ekleme ve yönetimi için <strong>Personel</strong> bölümünü seçin.
+                    , çalışan yönetimi için <strong>Personel</strong> ve ürün etiketi üretimi için <strong>Barkod Etiketleri</strong> bölümünü seçin.
                   </>
                 ) : (
                   ' seçin.'
@@ -417,7 +418,7 @@ export default function AtlasDepoApp() {
 
             <div
               className={`grid grid-cols-1 gap-5 ${
-                isManager ? 'md:grid-cols-2 lg:grid-cols-4' : 'md:grid-cols-3'
+                isManager ? 'md:grid-cols-2 lg:grid-cols-3' : 'md:grid-cols-3'
               }`}
             >
               <button
@@ -491,25 +492,47 @@ export default function AtlasDepoApp() {
               </button>
 
               {isManager && (
-                <button
-                  type="button"
-                  onClick={() => setActiveView('PERSONNEL')}
-                  className="text-left bg-white hover:border-indigo-600 hover:shadow-lg rounded-2xl p-6 shadow-sm border-2 border-slate-200 transition flex flex-col justify-between space-y-5"
-                >
-                  <div className="space-y-2">
-                    <span className="inline-block px-3 py-1 text-xs font-bold bg-indigo-100 text-indigo-800 rounded-lg">
-                      4. Seçenek
-                    </span>
-                    <h3 className="text-2xl font-bold text-slate-900">Personel</h3>
-                    <p className="text-sm text-slate-600">
-                      Sisteme <strong>Personel Ekle</strong> (Depo Sorumlusu veya Depo Personeli), görevden ayrılanları <strong>Personel Çıkar</strong> ile kaldır ve <strong>Personel Bilgileri</strong> ekranından çalışan detaylarını sorgula.
-                    </p>
-                  </div>
+                <>
+                  <button
+                    type="button"
+                    onClick={() => setActiveView('PERSONNEL')}
+                    className="text-left bg-white hover:border-indigo-600 hover:shadow-lg rounded-2xl p-6 shadow-sm border-2 border-slate-200 transition flex flex-col justify-between space-y-5"
+                  >
+                    <div className="space-y-2">
+                      <span className="inline-block px-3 py-1 text-xs font-bold bg-indigo-100 text-indigo-800 rounded-lg">
+                        4. Seçenek
+                      </span>
+                      <h3 className="text-2xl font-bold text-slate-900">Personel</h3>
+                      <p className="text-sm text-slate-600">
+                        Sisteme <strong>Personel Ekle</strong> (Depo Sorumlusu veya Depo Personeli), görevden ayrılanları <strong>Personel Çıkar</strong> ile kaldır ve <strong>Personel Bilgileri</strong> ekranından çalışan detaylarını sorgula.
+                      </p>
+                    </div>
 
-                  <div className="w-full py-3 text-center rounded-xl bg-indigo-600 text-white font-bold text-sm">
-                    Personel Ekranını Aç →
-                  </div>
-                </button>
+                    <div className="w-full py-3 text-center rounded-xl bg-indigo-600 text-white font-bold text-sm">
+                      Personel Ekranını Aç →
+                    </div>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => setActiveView('BARCODES')}
+                    className="text-left bg-white hover:border-violet-600 hover:shadow-lg rounded-2xl p-6 shadow-sm border-2 border-slate-200 transition flex flex-col justify-between space-y-5"
+                  >
+                    <div className="space-y-2">
+                      <span className="inline-block px-3 py-1 text-xs font-bold bg-violet-100 text-violet-800 rounded-lg">
+                        5. Seçenek
+                      </span>
+                      <h3 className="text-2xl font-bold text-slate-900">Barkod Etiketleri</h3>
+                      <p className="text-sm text-slate-600">
+                        Ürünlerin SKU kodları için <strong>Code-128</strong> barkod etiketleri oluşturun, tekil PNG olarak indirin veya yazdırılabilir etiket sayfası hazırlayın.
+                      </p>
+                    </div>
+
+                    <div className="w-full py-3 text-center rounded-xl bg-violet-600 text-white font-bold text-sm">
+                      Barkod Üreticiyi Aç →
+                    </div>
+                  </button>
+                </>
               )}
             </div>
           </div>
@@ -592,6 +615,11 @@ export default function AtlasDepoApp() {
             profiles={profiles}
             transactions={transactions}
             onReloadData={() => loadAllData(session.user.id)}
+            onBackToMenu={() => setActiveView('MENU')}
+          />
+        ) : isManager && activeView === 'BARCODES' ? (
+          <BarcodeGeneratorWorkflow
+            products={products}
             onBackToMenu={() => setActiveView('MENU')}
           />
         ) : activeView === 'ORDERS' ? (

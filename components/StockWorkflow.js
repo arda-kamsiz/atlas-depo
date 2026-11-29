@@ -38,7 +38,6 @@ export default function StockWorkflow({
   );
   const [activeOperation, setActiveOperation] = useState('GIRIS');
 
-  // İşlem form state'leri
   const [sourceShelfId, setSourceShelfId] = useState('');
   const [targetWarehouse, setTargetWarehouse] = useState(
     isPersonnel ? assignedWarehouse : 'DEPO-1'
@@ -46,7 +45,6 @@ export default function StockWorkflow({
   const [targetShelfId, setTargetShelfId] = useState('');
   const [note, setNote] = useState('');
 
-  // Personel ise kaynak depo her zaman otomatik kendi deposu olarak ayarlanır
   useEffect(() => {
     if (isPersonnel && assignedWarehouse) {
       setSelectedWarehouse(assignedWarehouse);
@@ -54,18 +52,16 @@ export default function StockWorkflow({
     }
   }, [isPersonnel, assignedWarehouse]);
 
-  // Çoklu ürün seçimi: [{ productId, quantity }]
   const [selectedItems, setSelectedItems] = useState([]);
   const [productSearch, setProductSearch] = useState('');
   const [selectedCategory, setSelectedCategory] = useState('ALL');
 
-  // Stok Sorgulama filtreleri
   const [querySearch, setQuerySearch] = useState('');
   const [queryShelfFilter, setQueryShelfFilter] = useState('ALL');
   const [queryOnlyCritical, setQueryOnlyCritical] = useState(false);
 
-  // Barkod okuyucu modal durumu: null | 'OPERATION' | 'QUERY'
   const [scannerTarget, setScannerTarget] = useState(null);
+  const [scanAlert, setScanAlert] = useState(null);
 
   const [submitting, setSubmitting] = useState(false);
   const [feedback, setFeedback] = useState(null);
@@ -149,7 +145,6 @@ export default function StockWorkflow({
     return map;
   }, [activeWarehouseLocations, products, stocks]);
 
-  // Barkod veya ürün koduyla tam eşleşen ürünü bul
   const findProductByCode = useCallback(
     (rawCode) => {
       const clean = (rawCode || '').trim().toLowerCase();
@@ -165,7 +160,6 @@ export default function StockWorkflow({
     [products]
   );
 
-  // Filtrelenmiş ürün listesi (işlem ekleme için)
   const filteredProducts = useMemo(() => {
     const q = productSearch.trim().toLowerCase();
     return products
@@ -184,7 +178,6 @@ export default function StockWorkflow({
       .sort((a, b) => a.sku.localeCompare(b.sku));
   }, [products, selectedCategory, productSearch]);
 
-  // Stok Sorgulama satırları (yalnızca aktif kaynak depo)
   const queryStockRows = useMemo(() => {
     const q = querySearch.trim().toLowerCase();
     const activeLocIds = new Set(activeWarehouseLocations.map((l) => l.id));
@@ -263,7 +256,6 @@ export default function StockWorkflow({
     );
   }
 
-  // Kamera veya el terminali ile okutulan barkodu işle
   function applyScannedCode(code, mode) {
     const cleanCode = (code || '').trim();
     if (!cleanCode) return;
@@ -271,7 +263,21 @@ export default function StockWorkflow({
     const matched = findProductByCode(cleanCode);
 
     if (mode === 'QUERY') {
-      setQuerySearch(matched ? matched.sku : cleanCode);
+      if (matched) {
+        setQuerySearch(matched.sku);
+        setScanAlert({
+          type: 'success',
+          code: cleanCode,
+          text: `Barkod okundu: [${matched.sku}] ${matched.name} filtrelendi.`,
+        });
+      } else {
+        setQuerySearch(cleanCode);
+        setScanAlert({
+          type: 'warning',
+          code: cleanCode,
+          text: `"${cleanCode}" barkodu okundu ancak sistemde bu barkoda kayıtlı ürün bulunamadı.`,
+        });
+      }
       return;
     }
 
@@ -279,16 +285,18 @@ export default function StockWorkflow({
       setSelectedCategory('ALL');
       setProductSearch('');
       handleAddProduct(matched.id, true);
-      setFeedback({
+      setScanAlert({
         type: 'success',
+        code: cleanCode,
         text: `Barkod okundu: [${matched.sku}] ${matched.name} işlem listesine eklendi.`,
       });
     } else {
       setSelectedCategory('ALL');
       setProductSearch(cleanCode);
-      setFeedback({
-        type: 'error',
-        text: `"${cleanCode}" barkoduyla tam eşleşen ürün bulunamadı, arama kutusuna yazıldı.`,
+      setScanAlert({
+        type: 'warning',
+        code: cleanCode,
+        text: `"${cleanCode}" barkodu okundu ancak sistemde bu barkoda kayıtlı ürün bulunamadı.`,
       });
     }
   }
@@ -523,6 +531,7 @@ export default function StockWorkflow({
         text: `${selectedItems.length} kalem ürün için işlem başarıyla kaydedildi ve stoklar güncellendi.`,
       });
       setSelectedItems([]);
+      setScanAlert(null);
       setNote('');
 
       if (onReloadData) {
@@ -540,7 +549,6 @@ export default function StockWorkflow({
 
   return (
     <div className="space-y-5">
-      {/* KAMERA BARKOD OKUYUCU PENCERESİ */}
       <BarcodeScannerModal
         isOpen={scannerTarget !== null}
         onClose={() => setScannerTarget(null)}
@@ -594,6 +602,7 @@ export default function StockWorkflow({
                     setSelectedWarehouse(w.code);
                     setTargetWarehouse(w.code);
                     setSelectedItems([]);
+                    setScanAlert(null);
                     setFeedback(null);
                   }}
                   className={`p-3.5 rounded-xl border-2 text-left transition ${
@@ -624,6 +633,7 @@ export default function StockWorkflow({
                 onClick={() => {
                   setActiveOperation(op.id);
                   setSelectedItems([]);
+                  setScanAlert(null);
                   setFeedback(null);
                 }}
                 className={`px-4 py-2 rounded-lg text-xs sm:text-sm font-bold transition ${
@@ -638,6 +648,39 @@ export default function StockWorkflow({
           })}
         </div>
       </div>
+
+      {/* BARKOD OKUMA SONUÇ BİLDİRİMİ (ÜSTTE GÖRÜNÜR) */}
+      {scanAlert && (
+        <div
+          className={`p-4 rounded-xl border-2 flex flex-wrap items-center justify-between gap-3 text-xs sm:text-sm font-semibold shadow-sm ${
+            scanAlert.type === 'success'
+              ? 'bg-emerald-50 border-emerald-400 text-emerald-900'
+              : 'bg-amber-50 border-amber-400 text-amber-950'
+          }`}
+        >
+          <div>
+            <span>{scanAlert.text}</span>
+            {scanAlert.type === 'warning' && (
+              <span className="block text-xs font-normal text-amber-800 mt-0.5">
+                Not: Sistemde yalnızca tanımlı SKU kodlarına (örn. KHV001) veya barkod alanına kayıtlı ürünlere işlem yapılabilir.
+              </span>
+            )}
+          </div>
+          <button
+            type="button"
+            onClick={() => {
+              setScanAlert(null);
+              if (scanAlert.type === 'warning') {
+                setProductSearch('');
+                setQuerySearch('');
+              }
+            }}
+            className="px-3 py-1.5 rounded-lg bg-white border border-slate-300 hover:bg-slate-50 text-slate-800 text-xs font-bold"
+          >
+            Temizle ✕
+          </button>
+        </div>
+      )}
 
       {/* ============================================================
           STOK SORGULAMA EKRANI
@@ -961,52 +1004,58 @@ export default function StockWorkflow({
             </div>
 
             <div className="max-h-80 overflow-y-auto border border-slate-200 rounded-xl divide-y divide-slate-100">
-              {filteredProducts.map((prod) => {
-                const isAdded = selectedItems.some((i) => i.productId === prod.id);
-                const shelfQty = shelfStockMap.get(prod.id) ?? 0;
-                const totalWhQty = warehouseTotalStockMap.get(prod.id) ?? 0;
+              {filteredProducts.length === 0 ? (
+                <div className="py-8 text-center text-xs text-slate-500">
+                  Arama kriterine uygun sistem ürünü bulunamadı.
+                </div>
+              ) : (
+                filteredProducts.map((prod) => {
+                  const isAdded = selectedItems.some((i) => i.productId === prod.id);
+                  const shelfQty = shelfStockMap.get(prod.id) ?? 0;
+                  const totalWhQty = warehouseTotalStockMap.get(prod.id) ?? 0;
 
-                return (
-                  <div
-                    key={prod.id}
-                    className={`p-3.5 flex flex-wrap items-center justify-between gap-3 ${
-                      isAdded ? 'bg-blue-50/60' : 'hover:bg-slate-50'
-                    }`}
-                  >
-                    <div>
-                      <div className="flex items-center gap-2">
-                        <span className="px-2 py-0.5 text-xs font-mono font-bold bg-slate-900 text-white rounded">
-                          {prod.sku}
-                        </span>
-                        <span className="font-semibold text-sm text-slate-900">{prod.name}</span>
-                      </div>
-                      <div className="text-xs text-slate-500 mt-0.5">
-                        {prod.brand} • {prod.category} • Raf Stoğu:{' '}
-                        <strong>
-                          {shelfQty} {prod.unit}
-                        </strong>{' '}
-                        • Depo Toplam:{' '}
-                        <strong>
-                          {totalWhQty} {prod.unit}
-                        </strong>
-                      </div>
-                    </div>
-
-                    <button
-                      type="button"
-                      disabled={isAdded}
-                      onClick={() => handleAddProduct(prod.id)}
-                      className={`px-3.5 py-1.5 rounded-lg text-xs font-bold transition ${
-                        isAdded
-                          ? 'bg-emerald-100 text-emerald-800 cursor-default'
-                          : 'bg-blue-600 hover:bg-blue-700 text-white'
+                  return (
+                    <div
+                      key={prod.id}
+                      className={`p-3.5 flex flex-wrap items-center justify-between gap-3 ${
+                        isAdded ? 'bg-blue-50/60' : 'hover:bg-slate-50'
                       }`}
                     >
-                      {isAdded ? '✓ Eklendi' : '+ Listeye Ekle'}
-                    </button>
-                  </div>
-                );
-              })}
+                      <div>
+                        <div className="flex items-center gap-2">
+                          <span className="px-2 py-0.5 text-xs font-mono font-bold bg-slate-900 text-white rounded">
+                            {prod.sku}
+                          </span>
+                          <span className="font-semibold text-sm text-slate-900">{prod.name}</span>
+                        </div>
+                        <div className="text-xs text-slate-500 mt-0.5">
+                          {prod.brand} • {prod.category} • Raf Stoğu:{' '}
+                          <strong>
+                            {shelfQty} {prod.unit}
+                          </strong>{' '}
+                          • Depo Toplam:{' '}
+                          <strong>
+                            {totalWhQty} {prod.unit}
+                          </strong>
+                        </div>
+                      </div>
+
+                      <button
+                        type="button"
+                        disabled={isAdded}
+                        onClick={() => handleAddProduct(prod.id)}
+                        className={`px-3.5 py-1.5 rounded-lg text-xs font-bold transition ${
+                          isAdded
+                            ? 'bg-emerald-100 text-emerald-800 cursor-default'
+                            : 'bg-blue-600 hover:bg-blue-700 text-white'
+                        }`}
+                      >
+                        {isAdded ? '✓ Eklendi' : '+ Listeye Ekle'}
+                      </button>
+                    </div>
+                  );
+                })
+              )}
             </div>
           </div>
 

@@ -10,8 +10,17 @@ export default function BarcodeScannerModal({
 }) {
   const [cameraError, setCameraError] = useState('');
   const [starting, setStarting] = useState(true);
+  const [detectedText, setDetectedText] = useState('');
+
   const scannerRef = useRef(null);
   const hasScannedRef = useRef(false);
+  const onScanSuccessRef = useRef(onScanSuccess);
+  const onCloseRef = useRef(onClose);
+
+  useEffect(() => {
+    onScanSuccessRef.current = onScanSuccess;
+    onCloseRef.current = onClose;
+  }, [onScanSuccess, onClose]);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -19,6 +28,7 @@ export default function BarcodeScannerModal({
     let isMounted = true;
     hasScannedRef.current = false;
     setCameraError('');
+    setDetectedText('');
     setStarting(true);
 
     async function startScanner() {
@@ -28,31 +38,43 @@ export default function BarcodeScannerModal({
 
         const formatsToSupport = [
           Html5QrcodeSupportedFormats.CODE_128,
-          Html5QrcodeSupportedFormats.CODE_39,
           Html5QrcodeSupportedFormats.EAN_13,
           Html5QrcodeSupportedFormats.EAN_8,
+          Html5QrcodeSupportedFormats.CODE_39,
           Html5QrcodeSupportedFormats.UPC_A,
           Html5QrcodeSupportedFormats.UPC_E,
           Html5QrcodeSupportedFormats.ITF,
-          Html5QrcodeSupportedFormats.CODABAR,
           Html5QrcodeSupportedFormats.QR_CODE,
         ];
 
         const html5QrCode = new Html5Qrcode('atlas-barcode-reader', {
           formatsToSupport,
+          experimentalFeatures: {
+            useBarCodeDetectorIfSupported: true,
+          },
           verbose: false,
         });
         scannerRef.current = html5QrCode;
 
         const config = {
-          fps: 12,
-          qrbox: { width: 260, height: 150 },
-          aspectRatio: 1.5,
+          fps: 20,
+          disableFlip: true,
+          qrbox: (viewfinderWidth, viewfinderHeight) => ({
+            width: Math.max(240, Math.min(380, Math.floor(viewfinderWidth * 0.88))),
+            height: Math.max(120, Math.min(180, Math.floor(viewfinderHeight * 0.45))),
+          }),
+          videoConstraints: {
+            facingMode: 'environment',
+            width: { ideal: 1280 },
+            height: { ideal: 720 },
+          },
         };
 
         const handleDecoded = async (decodedText) => {
           if (hasScannedRef.current || !isMounted) return;
           hasScannedRef.current = true;
+          const clean = decodedText.trim();
+          setDetectedText(clean);
 
           try {
             if (html5QrCode.isScanning) {
@@ -63,8 +85,10 @@ export default function BarcodeScannerModal({
             // Durdurma sırasındaki olası durumları yoksay
           }
 
-          onScanSuccess(decodedText.trim());
-          onClose();
+          setTimeout(() => {
+            if (onScanSuccessRef.current) onScanSuccessRef.current(clean);
+            if (onCloseRef.current) onCloseRef.current();
+          }, 180);
         };
 
         try {
@@ -74,7 +98,16 @@ export default function BarcodeScannerModal({
           if (!cameras || cameras.length === 0) {
             throw new Error('Cihazda kullanılabilir kamera bulunamadı.');
           }
-          await html5QrCode.start(cameras[0].id, config, handleDecoded, () => {});
+          await html5QrCode.start(
+            cameras[0].id,
+            {
+              fps: 20,
+              disableFlip: true,
+              qrbox: config.qrbox,
+            },
+            handleDecoded,
+            () => {}
+          );
         }
 
         if (isMounted) {
@@ -105,7 +138,7 @@ export default function BarcodeScannerModal({
           .catch(() => {});
       }
     };
-  }, [isOpen, onClose, onScanSuccess]);
+  }, [isOpen]);
 
   if (!isOpen) return null;
 
@@ -116,7 +149,7 @@ export default function BarcodeScannerModal({
           <div>
             <h3 className="text-sm sm:text-base font-bold">{title}</h3>
             <p className="text-[11px] text-slate-300">
-              Ürün barkodunu veya QR kodunu kamera çerçevesine hizalayın
+              Barkodu yatay çizgiler çerçeveye sığacak şekilde 15–20 cm uzaktan tutun
             </p>
           </div>
           <button
@@ -130,8 +163,14 @@ export default function BarcodeScannerModal({
 
         <div className="p-5 space-y-4">
           {starting && !cameraError && (
-            <div className="py-6 text-center text-xs font-medium text-slate-500">
-              Kamera başlatılıyor, lütfen izin isteğini onaylayın...
+            <div className="py-4 text-center text-xs font-medium text-slate-500">
+              Yüksek çözünürlüklü kamera başlatılıyor...
+            </div>
+          )}
+
+          {detectedText && (
+            <div className="p-3 rounded-xl bg-emerald-50 border border-emerald-300 text-center text-xs sm:text-sm font-bold text-emerald-800">
+              Barkod Okundu: {detectedText}
             </div>
           )}
 
@@ -139,9 +178,6 @@ export default function BarcodeScannerModal({
             <div className="p-4 rounded-xl bg-red-50 border border-red-200 text-xs sm:text-sm text-red-700 space-y-2">
               <div className="font-bold">Kamera Erişim Hatası</div>
               <div>{cameraError}</div>
-              <div className="text-[11px] text-red-600">
-                Not: Mobil cihazlarda kamera erişimi için sayfanın HTTPS (canlı Vercel adresi) veya bilgisayarda localhost üzerinden açılması gerekir.
-              </div>
             </div>
           ) : (
             <div className="overflow-hidden rounded-xl border-2 border-blue-500 bg-black">
@@ -150,7 +186,7 @@ export default function BarcodeScannerModal({
           )}
 
           <div className="flex items-center justify-between text-[11px] text-slate-500">
-            <span>Desteklenen: EAN-13, Code-128, Code-39, UPC, QR</span>
+            <span>Code-128, EAN-13, EAN-8, UPC, QR</span>
             <button
               type="button"
               onClick={onClose}
