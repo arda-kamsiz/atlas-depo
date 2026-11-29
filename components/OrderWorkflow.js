@@ -73,6 +73,7 @@ export default function OrderWorkflow({
   products = [],
   stocks = [],
   initialSubView = 'MENU',
+  prefillSupplyOrder = null,
   onReloadData,
   onBackToMenu,
 }) {
@@ -100,6 +101,24 @@ export default function OrderWorkflow({
   const [note, setNote] = useState('');
   const [selectedItems, setSelectedItems] = useState([]);
 
+  useEffect(() => {
+    if (!prefillSupplyOrder) return;
+    setSubView('SIPARIS_VER');
+    setFeedback(null);
+    if (prefillSupplyOrder.warehouseCode && !isPersonnel) {
+      setSelectedWarehouse(prefillSupplyOrder.warehouseCode);
+    }
+    if (Array.isArray(prefillSupplyOrder.items) && prefillSupplyOrder.items.length > 0) {
+      setSelectedItems(
+        prefillSupplyOrder.items.map((it) => ({
+          productId: it.productId,
+          quantity: String(it.quantity || '1'),
+          locationId: String(it.locationId || ''),
+        }))
+      );
+    }
+  }, [prefillSupplyOrder, isPersonnel]);
+
   const [productSearch, setProductSearch] = useState('');
   const [selectedCategory, setSelectedCategory] = useState('ALL');
   const [statusSearch, setStatusSearch] = useState('');
@@ -111,6 +130,12 @@ export default function OrderWorkflow({
   const [modalLocationId, setModalLocationId] = useState('');
   const [modalError, setModalError] = useState('');
   const [notFoundBarcodeModal, setNotFoundBarcodeModal] = useState(null);
+
+  // Sipariş özeti ve 3 butonlu onay penceresi (Vazgeç / Düzenle / Onay)
+  const [confirmOrderModal, setConfirmOrderModal] = useState(null);
+
+  // Sonuç penceresi ("İşleminiz Onaylandı" / "İşleminiz İptal Edildi")
+  const [orderResultModal, setOrderResultModal] = useState(null);
 
   const [submitting, setSubmitting] = useState(false);
   const [updatingOrderId, setUpdatingOrderId] = useState(null);
@@ -429,7 +454,8 @@ export default function OrderWorkflow({
     }
   }
 
-  async function handleCreateOrder(e) {
+  // Form gönderildiğinde önce doğrulama yapıp 3 butonlu Sipariş Özeti ve Onay Penceresini açar
+  function handleCreateOrder(e) {
     e.preventDefault();
     if (submitting) return;
     setFeedback(null);
@@ -496,18 +522,45 @@ export default function OrderWorkflow({
       }
     }
 
+    const whObj = WAREHOUSES.find((w) => w.code === activeWarehouseCode);
+    const initialStatus =
+      !isCustomerOrder && isPersonnel
+        ? 'Sorumlu Onayı Bekliyor'
+        : 'Onaylandı / Hazırlanıyor';
+
+    setConfirmOrderModal({
+      isCustomerOrder,
+      warehouseCode: activeWarehouseCode,
+      warehouseName: whObj?.name || activeWarehouseCode,
+      district,
+      partyName: partyName.trim(),
+      note: note.trim(),
+      initialStatus,
+      items: selectedItems,
+    });
+  }
+
+  // Onay modalından "Onay" tıklandığında siparişi veritabanına kaydeden fonksiyon
+  async function commitOrderToDatabase() {
+    if (!confirmOrderModal || submitting) return;
     setSubmitting(true);
 
+    const {
+      isCustomerOrder,
+      warehouseCode,
+      warehouseName,
+      district: orderDistrict,
+      partyName: orderPartyName,
+      note: orderNote,
+      initialStatus,
+      items,
+    } = confirmOrderModal;
+
     try {
-      const whObj = WAREHOUSES.find((w) => w.code === activeWarehouseCode);
       const prefix = isCustomerOrder ? 'MLS' : 'TDR';
       const orderCode = `${prefix}-${Date.now().toString().slice(-6)}`;
-      const initialStatus =
-        !isCustomerOrder && isPersonnel
-          ? 'Sorumlu Onayı Bekliyor'
-          : 'Onaylandı / Hazırlanıyor';
 
-      const shelfSummary = selectedItems
+      const shelfSummary = items
         .map((it) => {
           const prod = productMap.get(it.productId);
           const loc = locationMap.get(Number(it.locationId));
@@ -517,8 +570,8 @@ export default function OrderWorkflow({
         .join(', ');
 
       const noteParts = [];
-      if (isCustomerOrder) noteParts.push(`Teslimat İlçesi: ${district}`);
-      if (note.trim()) noteParts.push(note.trim());
+      if (isCustomerOrder) noteParts.push(`Teslimat İlçesi: ${orderDistrict}`);
+      if (orderNote) noteParts.push(orderNote);
       if (shelfSummary) noteParts.push(`Raflar: ${shelfSummary}`);
       const composedNote = noteParts.length > 0 ? noteParts.join(' • ') : null;
 
@@ -527,9 +580,9 @@ export default function OrderWorkflow({
         .insert({
           order_code: orderCode,
           order_type: isCustomerOrder ? 'ALINAN' : 'TEDARIK',
-          warehouse_code: activeWarehouseCode,
-          warehouse_name: whObj?.name || activeWarehouseCode,
-          party_name: partyName.trim(),
+          warehouse_code: warehouseCode,
+          warehouse_name: warehouseName,
+          party_name: orderPartyName,
           status: initialStatus,
           note: composedNote,
           created_by: session?.user?.id || null,
@@ -543,9 +596,9 @@ export default function OrderWorkflow({
           .insert({
             order_code: orderCode,
             order_type: isCustomerOrder ? 'ALINAN' : 'TEDARİK',
-            warehouse_code: activeWarehouseCode,
-            warehouse_name: whObj?.name || activeWarehouseCode,
-            party_name: partyName.trim(),
+            warehouse_code: warehouseCode,
+            warehouse_name: warehouseName,
+            party_name: orderPartyName,
             status: initialStatus,
             note: composedNote,
             created_by: session?.user?.id || null,
@@ -558,41 +611,69 @@ export default function OrderWorkflow({
 
       if (orderErr) throw orderErr;
 
-      const itemPayloadWithLoc = selectedItems.map((it) => ({
-        order_id: insertedOrder.id,
-        product_id: it.productId,
-        quantity: Number(it.quantity),
-        location_id: Number(it.locationId),
-      }));
-
-      let { error: itemsErr } = await supabase
-        .from('order_items')
-        .insert(itemPayloadWithLoc);
-
-      if (itemsErr && itemsErr.message?.includes('location_id')) {
-        const fallbackPayload = selectedItems.map((it) => ({
+      const sampleItem = orderItems[0] || null;
+      let itemPayload = items.map((it) => {
+        const prod = productMap.get(it.productId);
+        const baseRow = {
           order_id: insertedOrder.id,
           product_id: it.productId,
+          sku: prod?.sku || '',
           quantity: Number(it.quantity),
-        }));
-        const retryItems = await supabase
-          .from('order_items')
-          .insert(fallbackPayload);
-        itemsErr = retryItems.error;
+        };
+
+        if (sampleItem) {
+          if ('product_name' in sampleItem) baseRow.product_name = prod?.name || '';
+          if ('unit' in sampleItem) baseRow.unit = prod?.unit || '';
+          if ('location_id' in sampleItem) baseRow.location_id = Number(it.locationId);
+        } else {
+          baseRow.product_name = prod?.name || '';
+          baseRow.unit = prod?.unit || '';
+          baseRow.location_id = Number(it.locationId);
+        }
+
+        return baseRow;
+      });
+
+      let itemsErr = null;
+      for (let attempt = 0; attempt < 5; attempt += 1) {
+        const res = await supabase.from('order_items').insert(itemPayload);
+        itemsErr = res.error;
+        if (!itemsErr) break;
+
+        const missingColMatch =
+          itemsErr.message?.match(/Could not find the '([^']+)' column/i) ||
+          itemsErr.message?.match(/column "([^"]+)" of relation "order_items" does not exist/i);
+
+        if (missingColMatch && missingColMatch[1]) {
+          const badCol = missingColMatch[1];
+          itemPayload = itemPayload.map((row) => {
+            const copy = { ...row };
+            delete copy[badCol];
+            return copy;
+          });
+        } else {
+          break;
+        }
       }
 
       if (itemsErr) throw itemsErr;
 
-      setFeedback({
-        type: 'success',
-        text: `${orderCode} numaralı sipariş başarıyla oluşturuldu (${initialStatus}).`,
-      });
+      setConfirmOrderModal(null);
       setPartyName('');
       setNote('');
       setSelectedItems([]);
       await loadOrders();
       if (onReloadData) await onReloadData();
+
+      setOrderResultModal({
+        status: 'APPROVED',
+        title: 'İşleminiz Onaylandı',
+        message: `${orderCode} numaralı ${
+          isCustomerOrder ? 'müşteri siparişi' : 'tedarik siparişi'
+        } (${warehouseName} • ${orderPartyName}) başarıyla oluşturuldu.`,
+      });
     } catch (err) {
+      setConfirmOrderModal(null);
       setFeedback({
         type: 'error',
         text: `Sipariş oluşturulurken hata oluştu: ${err?.message || 'Bilinmeyen hata'}`,
@@ -600,6 +681,19 @@ export default function OrderWorkflow({
     } finally {
       setSubmitting(false);
     }
+  }
+
+  // Onay modalından "Vazgeç" tıklandığında seçimleri temizleyip iptal penceresi açar
+  function handleCancelOrderSummary() {
+    setConfirmOrderModal(null);
+    setPartyName('');
+    setNote('');
+    setSelectedItems([]);
+    setOrderResultModal({
+      status: 'CANCELLED',
+      title: 'İşleminiz İptal Edildi',
+      message: 'Sipariş işlemi iptal edildi. Herhangi bir sipariş kaydı oluşturulmadı.',
+    });
   }
 
   async function handleUpdateOrderStatus(order, nextStatus) {
@@ -716,6 +810,202 @@ export default function OrderWorkflow({
         onScanSuccess={handleScanCode}
         title="Sipariş Ürün Seçimi • Barkod Okut"
       />
+
+      {/* SİPARİŞ ÖZETİ VE 3 BUTONLU ONAY PENCERESİ (VAZGEÇ / DÜZENLE / ONAY) */}
+      {confirmOrderModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/80 px-4">
+          <div className="w-full max-w-xl bg-white rounded-2xl shadow-2xl border-2 border-slate-800 overflow-hidden max-h-[92vh] overflow-y-auto">
+            <div className="px-5 py-4 bg-slate-900 text-white flex items-center justify-between gap-2">
+              <div>
+                <span className="inline-block px-2 py-0.5 text-[11px] font-bold bg-amber-400 text-slate-950 rounded mb-1">
+                  Son Kontrol • Sipariş Özeti
+                </span>
+                <h3 className="text-base font-bold">
+                  {confirmOrderModal.isCustomerOrder
+                    ? 'Müşteri Siparişi (Sipariş Al) Özeti'
+                    : 'Tedarik Siparişi (Sipariş Ver) Özeti'}
+                </h3>
+              </div>
+              <button
+                type="button"
+                disabled={submitting}
+                onClick={() => setConfirmOrderModal(null)}
+                className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs font-bold text-slate-200"
+              >
+                ✕
+              </button>
+            </div>
+
+            <div className="p-5 space-y-4">
+              <div className="p-3.5 rounded-xl bg-slate-50 border border-slate-200 grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-xs">
+                <div>
+                  <span className="text-slate-500 block">İlgili Depo</span>
+                  <span className="font-bold text-slate-900">
+                    {confirmOrderModal.warehouseName} ({confirmOrderModal.warehouseCode})
+                  </span>
+                </div>
+
+                <div>
+                  <span className="text-slate-500 block">
+                    {confirmOrderModal.isCustomerOrder ? 'Müşteri / Firma' : 'Tedarikçi Firma'}
+                  </span>
+                  <span className="font-bold text-slate-900">{confirmOrderModal.partyName}</span>
+                </div>
+
+                {confirmOrderModal.isCustomerOrder && (
+                  <div>
+                    <span className="text-slate-500 block">Teslimat İlçesi</span>
+                    <span className="font-bold text-slate-900">{confirmOrderModal.district}</span>
+                  </div>
+                )}
+
+                <div>
+                  <span className="text-slate-500 block">Sipariş Durumu</span>
+                  <span className="font-bold text-slate-900">
+                    {confirmOrderModal.initialStatus}
+                  </span>
+                </div>
+
+                {confirmOrderModal.note && (
+                  <div className="sm:col-span-2 pt-1 border-t border-slate-200">
+                    <span className="text-slate-500 block">Sipariş Notu</span>
+                    <span className="font-semibold text-slate-800">{confirmOrderModal.note}</span>
+                  </div>
+                )}
+              </div>
+
+              <div className="space-y-2">
+                <div className="text-xs font-bold uppercase text-slate-600">
+                  Sipariş Kalemleri ({confirmOrderModal.items.length} Ürün)
+                </div>
+
+                <div className="space-y-2 max-h-60 overflow-y-auto">
+                  {confirmOrderModal.items.map((item) => {
+                    const prod = productMap.get(item.productId);
+                    const loc = locationMap.get(Number(item.locationId));
+                    const shelfQty = getShelfStock(item.productId, item.locationId);
+
+                    return (
+                      <div
+                        key={`${item.productId}-${item.locationId}`}
+                        className="p-3 rounded-xl bg-emerald-50/50 border border-emerald-200 space-y-1"
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-1">
+                          <div className="flex items-center gap-1.5">
+                            <span className="px-2 py-0.5 text-[11px] font-mono font-bold bg-slate-900 text-white rounded">
+                              {prod?.sku}
+                            </span>
+                            <span className="text-xs sm:text-sm font-bold text-slate-900">
+                              {prod?.name}
+                            </span>
+                          </div>
+                          <span className="px-2 py-0.5 text-xs font-bold bg-emerald-600 text-white rounded">
+                            {item.quantity} {prod?.unit}
+                          </span>
+                        </div>
+
+                        <div className="text-xs text-slate-700 flex flex-wrap items-center gap-x-3 gap-y-1">
+                          <span>
+                            İşlem Rafı:{' '}
+                            <strong className="font-mono text-slate-900">
+                              {loc?.shelf_code || '-'}
+                            </strong>
+                          </span>
+                          <span>
+                            Mevcut Raf Stoğu:{' '}
+                            <strong>
+                              {shelfQty} {prod?.unit}
+                            </strong>
+                          </span>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <div className="grid grid-cols-3 gap-2 pt-3 border-t border-slate-200">
+                <button
+                  type="button"
+                  disabled={submitting}
+                  onClick={handleCancelOrderSummary}
+                  className="py-2.5 px-3 rounded-xl bg-red-600 hover:bg-red-700 text-white text-xs sm:text-sm font-bold shadow-sm transition"
+                >
+                  Vazgeç
+                </button>
+
+                <button
+                  type="button"
+                  disabled={submitting}
+                  onClick={() => setConfirmOrderModal(null)}
+                  className="py-2.5 px-3 rounded-xl bg-amber-500 hover:bg-amber-600 text-white text-xs sm:text-sm font-bold shadow-sm transition"
+                >
+                  Düzenle
+                </button>
+
+                <button
+                  type="button"
+                  disabled={submitting}
+                  onClick={commitOrderToDatabase}
+                  className="py-2.5 px-3 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:bg-emerald-400 text-white text-xs sm:text-sm font-bold shadow-sm transition"
+                >
+                  {submitting ? 'Kaydediliyor...' : 'Onay'}
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* SİPARİŞ SONUÇ PENCERESİ ("İŞLEMİNİZ ONAYLANDI" / "İŞLEMİNİZ İPTAL EDİLDİ") */}
+      {orderResultModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/80 px-4">
+          <div
+            className={`w-full max-w-md bg-white rounded-2xl shadow-2xl border-2 overflow-hidden ${
+              orderResultModal.status === 'APPROVED'
+                ? 'border-emerald-400'
+                : 'border-red-300'
+            }`}
+          >
+            <div
+              className={`px-5 py-4 text-white flex items-center justify-between ${
+                orderResultModal.status === 'APPROVED'
+                  ? 'bg-emerald-600'
+                  : 'bg-red-600'
+              }`}
+            >
+              <h3 className="text-base font-bold">{orderResultModal.title}</h3>
+              <button
+                type="button"
+                onClick={() => setOrderResultModal(null)}
+                className="px-2.5 py-1 rounded-lg bg-black/20 hover:bg-black/30 text-xs font-bold"
+              >
+                ✕
+              </button>
+            </div>
+
+            <div className="p-5 space-y-4">
+              <p className="text-xs sm:text-sm font-medium text-slate-700 leading-relaxed">
+                {orderResultModal.message}
+              </p>
+
+              <div className="flex justify-end">
+                <button
+                  type="button"
+                  onClick={() => setOrderResultModal(null)}
+                  className={`px-6 py-2.5 rounded-xl text-white text-xs sm:text-sm font-bold shadow-sm ${
+                    orderResultModal.status === 'APPROVED'
+                      ? 'bg-emerald-600 hover:bg-emerald-700'
+                      : 'bg-slate-900 hover:bg-slate-800'
+                  }`}
+                >
+                  Tamam
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
 
       {notFoundBarcodeModal !== null && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/80 px-4">

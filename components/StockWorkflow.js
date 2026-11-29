@@ -28,7 +28,16 @@ const OPERATIONS = [
   { id: 'TRANSFER', label: 'Depo / Raf Transferi', badge: 'bg-blue-100 text-blue-800' },
   { id: 'SAYIM', label: 'Sayım - Düzeltme', badge: 'bg-amber-100 text-amber-800' },
   { id: 'SORGULA', label: 'Stok Sorgulama', badge: 'bg-slate-200 text-slate-800' },
+  { id: 'SON_HAREKETLER', label: 'Son Hareketler', badge: 'bg-purple-100 text-purple-800' },
 ];
+
+const TX_TYPE_LABELS = {
+  GIRIS: { label: 'Stok Girişi', badge: 'bg-emerald-100 text-emerald-800' },
+  CIKIS: { label: 'Stok Çıkışı', badge: 'bg-red-100 text-red-800' },
+  TRANSFER: { label: 'Transfer', badge: 'bg-blue-100 text-blue-800' },
+  SAYIM: { label: 'Sayım - Düzeltme', badge: 'bg-amber-100 text-amber-800' },
+  IPTAL: { label: 'İptal Kaydı', badge: 'bg-slate-200 text-slate-700' },
+};
 
 export default function StockWorkflow({
   session,
@@ -40,6 +49,7 @@ export default function StockWorkflow({
   dataLoading = false,
   onReloadData,
   onBackToMenu,
+  onNavigateToSupplyOrder,
 }) {
   const isSupervisor = profile?.role === 'sorumlu';
   const isPersonnel = profile?.role === 'personel';
@@ -65,6 +75,11 @@ export default function StockWorkflow({
   const [queryShelfFilter, setQueryShelfFilter] = useState('ALL');
   const [queryOnlyCritical, setQueryOnlyCritical] = useState(false);
 
+  // Son hareketler filtreleri
+  const [txSearch, setTxSearch] = useState('');
+  const [txTypeFilter, setTxTypeFilter] = useState('ALL');
+  const [txAllWarehouses, setTxAllWarehouses] = useState(false);
+
   const [scannerTarget, setScannerTarget] = useState(null);
   const [lastScannerMode, setLastScannerMode] = useState('OPERATION');
   const [scannedProductModal, setScannedProductModal] = useState(null);
@@ -75,6 +90,19 @@ export default function StockWorkflow({
   const [modalError, setModalError] = useState('');
   const [notFoundBarcodeModal, setNotFoundBarcodeModal] = useState(null);
   const [scanAlert, setScanAlert] = useState(null);
+
+  // Yetersiz stok uyarı modalı
+  const [insufficientStockModal, setInsufficientStockModal] = useState(null);
+
+  // İşlem özeti ve 3 butonlu onay penceresi (Vazgeç / Düzenle / Onay)
+  const [confirmSummaryModal, setConfirmSummaryModal] = useState(null);
+
+  // Sonuç penceresi ("İşleminiz Onaylandı" / "İşleminiz İptal Edildi")
+  const [operationResultModal, setOperationResultModal] = useState(null);
+
+  // Son hareketlerden iptal onay penceresi
+  const [cancelTxModal, setCancelTxModal] = useState(null);
+  const [cancellingTxId, setCancellingTxId] = useState(null);
 
   const [submitting, setSubmitting] = useState(false);
   const [feedback, setFeedback] = useState(null);
@@ -226,6 +254,86 @@ export default function StockWorkflow({
     if (querySearch.trim().length < 2 || queryStockRows.length > 0) return [];
     return findSimilarProducts(querySearch, products);
   }, [products, querySearch, queryStockRows.length]);
+
+  // İptal edilmiş hareket ID'lerini tespit et (hem not içindeki etiketten hem iptal kayıtlarından)
+  const cancelledTxIdSet = useMemo(() => {
+    const set = new Set();
+    transactions.forEach((tx) => {
+      const noteStr = String(tx.note || '');
+      if (noteStr.includes('[İPTAL EDİLDİ]')) {
+        set.add(String(tx.id));
+      }
+      const refMatch = noteStr.match(/\[İPTAL REF #([^\]]+)\]/);
+      if (refMatch && refMatch[1]) {
+        set.add(String(refMatch[1]).trim());
+      }
+    });
+    return set;
+  }, [transactions]);
+
+  const visibleRecentTransactions = useMemo(() => {
+    const q = normalizeTurkish(txSearch);
+    return transactions
+      .map((tx) => {
+        const txType = String(tx.transaction_type || tx.type || '').toUpperCase();
+        const srcId = tx.source_location_id ?? tx.from_location_id ?? null;
+        const tgtId = tx.target_location_id ?? tx.to_location_id ?? null;
+        const srcLoc = srcId ? locationMap.get(Number(srcId)) : null;
+        const tgtLoc = tgtId ? locationMap.get(Number(tgtId)) : null;
+        const prod = productMap.get(tx.product_id);
+        const isCancelled = cancelledTxIdSet.has(String(tx.id));
+        const isReversalRecord =
+          txType === 'IPTAL' || String(tx.note || '').includes('[İPTAL REF #');
+
+        return {
+          ...tx,
+          txType,
+          srcLoc,
+          tgtLoc,
+          product: prod,
+          isCancelled,
+          isReversalRecord,
+        };
+      })
+      .filter((row) => {
+        if (!row.product) return false;
+
+        if (!isPersonnel && !txAllWarehouses) {
+          const matchesActiveWh =
+            row.srcLoc?.warehouse_code === activeWarehouseCode ||
+            row.tgtLoc?.warehouse_code === activeWarehouseCode;
+          if (!matchesActiveWh) return false;
+        }
+
+        if (txTypeFilter !== 'ALL' && row.txType !== txTypeFilter) {
+          return false;
+        }
+
+        if (q) {
+          const shelfSrc = normalizeTurkish(row.srcLoc?.shelf_code || '');
+          const shelfTgt = normalizeTurkish(row.tgtLoc?.shelf_code || '');
+          const noteNorm = normalizeTurkish(row.note || '');
+          return (
+            matchesProductQuery(q, row.product) ||
+            shelfSrc.includes(q) ||
+            shelfTgt.includes(q) ||
+            noteNorm.includes(q)
+          );
+        }
+
+        return true;
+      });
+  }, [
+    transactions,
+    locationMap,
+    productMap,
+    cancelledTxIdSet,
+    txSearch,
+    txTypeFilter,
+    txAllWarehouses,
+    isPersonnel,
+    activeWarehouseCode,
+  ]);
 
   function handleAddProduct(
     productId,
@@ -408,14 +516,6 @@ export default function StockWorkflow({
       return;
     }
 
-    const shelfAvail = getShelfStock(prod.id, modalSourceLocationId);
-    if ((activeOperation === 'CIKIS' || activeOperation === 'TRANSFER') && qtyNum > shelfAvail) {
-      setModalError(
-        `Seçili rafta yeterli stok yok (Mevcut: ${shelfAvail} ${prod.unit}).`
-      );
-      return;
-    }
-
     if (
       activeOperation === 'TRANSFER' &&
       String(modalSourceLocationId) === String(modalTargetLocationId)
@@ -501,85 +601,13 @@ export default function StockWorkflow({
     return row;
   }
 
-  async function handleExecuteOperation(e) {
-    e.preventDefault();
-    if (submitting || activeOperation === 'SORGULA') return;
-    setFeedback(null);
-
-    if (selectedItems.length === 0) {
-      setFeedback({ type: 'error', text: 'Lütfen işlem listesine en az bir ürün ekleyiniz.' });
-      return;
-    }
-
-    for (const item of selectedItems) {
-      const prod = productMap.get(item.productId);
-      const qty = Number(item.quantity);
-      const srcLocIdNum = Number(item.sourceLocationId);
-      const tgtLocIdNum = Number(item.targetLocationId);
-      const srcLocObj = locationMap.get(srcLocIdNum);
-      const tgtLocObj = locationMap.get(tgtLocIdNum);
-      const currentShelfQty = getShelfStock(item.productId, srcLocIdNum);
-
-      if (!srcLocObj) {
-        setFeedback({
-          type: 'error',
-          text: `[${prod?.sku}] ${prod?.name} için işlem rafı seçiniz.`,
-        });
-        return;
-      }
-
-      if (activeOperation === 'TRANSFER') {
-        if (!tgtLocObj) {
-          setFeedback({
-            type: 'error',
-            text: `[${prod?.sku}] ${prod?.name} için hedef raf seçiniz.`,
-          });
-          return;
-        }
-        if (String(srcLocIdNum) === String(tgtLocIdNum)) {
-          setFeedback({
-            type: 'error',
-            text: `[${prod?.sku}] ${prod?.name} için kaynak raf ile hedef raf aynı olamaz.`,
-          });
-          return;
-        }
-      }
-
-      const shelfCheck = validateProductShelfAssignment({
-        operation: activeOperation,
-        product: prod,
-        sourceLocation: srcLocObj,
-        targetLocation: tgtLocObj,
-        stocks,
-        allLocations: locations,
-      });
-
-      if (!shelfCheck.valid) {
-        setFeedback({ type: 'error', text: shelfCheck.message });
-        return;
-      }
-
-      if (Number.isNaN(qty) || (activeOperation === 'SAYIM' ? qty < 0 : qty <= 0)) {
-        setFeedback({
-          type: 'error',
-          text: `[${prod?.sku}] ${prod?.name} için geçerli bir miktar giriniz.`,
-        });
-        return;
-      }
-
-      if ((activeOperation === 'CIKIS' || activeOperation === 'TRANSFER') && qty > currentShelfQty) {
-        setFeedback({
-          type: 'error',
-          text: `Yetersiz raf stoğu: [${prod?.sku}] ${prod?.name} (Raf: ${srcLocObj.shelf_code}) için mevcut miktar ${currentShelfQty} ${prod?.unit}.`,
-        });
-        return;
-      }
-    }
-
+  // Onay modalından "Onay" tıklandığında veritabanına işleyen fonksiyon
+  async function commitItemsToDatabase(itemsToProcess) {
+    if (!itemsToProcess || itemsToProcess.length === 0) return;
     setSubmitting(true);
 
     try {
-      for (const item of selectedItems) {
+      for (const item of itemsToProcess) {
         const qty = Number(item.quantity);
         const srcLocIdNum = Number(item.sourceLocationId);
         const tgtLocIdNum = Number(item.targetLocationId);
@@ -696,10 +724,10 @@ export default function StockWorkflow({
         }
       }
 
-      setFeedback({
-        type: 'success',
-        text: `${selectedItems.length} kalem ürün için işlem başarıyla kaydedildi ve stoklar güncellendi.`,
-      });
+      const opLabel =
+        OPERATIONS.find((o) => o.id === activeOperation)?.label || 'Stok İşlemi';
+
+      setConfirmSummaryModal(null);
       setSelectedItems([]);
       setScanAlert(null);
       setNote('');
@@ -707,7 +735,14 @@ export default function StockWorkflow({
       if (onReloadData) {
         await onReloadData(session?.user?.id);
       }
+
+      setOperationResultModal({
+        status: 'APPROVED',
+        title: 'İşleminiz Onaylandı',
+        message: `${activeWarehouseObj?.name || activeWarehouseCode} için ${itemsToProcess.length} kalem ürünün "${opLabel}" işlemi başarıyla kaydedildi ve stoklar güncellendi.`,
+      });
     } catch (err) {
+      setConfirmSummaryModal(null);
       setFeedback({
         type: 'error',
         text: `Stok işlemi sırasında hata oluştu: ${err?.message || 'Bilinmeyen hata'}`,
@@ -715,6 +750,323 @@ export default function StockWorkflow({
     } finally {
       setSubmitting(false);
     }
+  }
+
+  // Son hareketlerden seçilen bir hareketi geri al / iptal et
+  async function handleConfirmRevertTransaction() {
+    if (!cancelTxModal || cancellingTxId) return;
+    const { tx, product, srcLoc, tgtLoc, txType, qty } = cancelTxModal;
+    setCancellingTxId(tx.id);
+    setFeedback(null);
+
+    try {
+      const fetchCurrentQty = async (locId) => {
+        const { data } = await supabase
+          .from('stocks')
+          .select('id, quantity')
+          .eq('product_id', tx.product_id)
+          .eq('location_id', locId)
+          .maybeSingle();
+        return {
+          rowId: data?.id || null,
+          qty: Number(data?.quantity ?? 0),
+        };
+      };
+
+      const upsertShelfQty = async (locId, nextQty, existingRowId) => {
+        if (existingRowId) {
+          const { error } = await supabase
+            .from('stocks')
+            .update({ quantity: nextQty })
+            .eq('id', existingRowId);
+          if (error) throw error;
+        } else {
+          const { error } = await supabase.from('stocks').insert({
+            product_id: tx.product_id,
+            location_id: locId,
+            quantity: nextQty,
+          });
+          if (error) throw error;
+        }
+      };
+
+      let logSrcId = null;
+      let logTgtId = null;
+      let logPrevQty = 0;
+      let logNewQty = 0;
+
+      if (txType === 'GIRIS') {
+        if (!tgtLoc) throw new Error('Giriş yapılan raf bilgisi bulunamadı.');
+        const cur = await fetchCurrentQty(tgtLoc.id);
+        if (cur.qty < qty) {
+          throw new Error(
+            `Raftaki mevcut stok (${cur.qty} ${product?.unit || ''}) iptal edilecek miktardan (${qty}) az olduğu için bu giriş hareketi geri alınamaz.`
+          );
+        }
+        logPrevQty = cur.qty;
+        logNewQty = cur.qty - qty;
+        logSrcId = tgtLoc.id;
+        await upsertShelfQty(tgtLoc.id, logNewQty, cur.rowId);
+      } else if (txType === 'CIKIS') {
+        if (!srcLoc) throw new Error('Çıkış yapılan raf bilgisi bulunamadı.');
+        const cur = await fetchCurrentQty(srcLoc.id);
+        logPrevQty = cur.qty;
+        logNewQty = cur.qty + qty;
+        logTgtId = srcLoc.id;
+        await upsertShelfQty(srcLoc.id, logNewQty, cur.rowId);
+      } else if (txType === 'TRANSFER') {
+        if (!srcLoc || !tgtLoc) {
+          throw new Error('Transfer kaynak veya hedef raf bilgisi eksik.');
+        }
+        const curTgt = await fetchCurrentQty(tgtLoc.id);
+        if (curTgt.qty < qty) {
+          throw new Error(
+            `Hedef raftaki mevcut stok (${curTgt.qty} ${product?.unit || ''}) transfer miktarından (${qty}) az olduğu için transfer iptal edilemez.`
+          );
+        }
+        const curSrc = await fetchCurrentQty(srcLoc.id);
+        logPrevQty = curTgt.qty;
+        logNewQty = curTgt.qty - qty;
+        logSrcId = tgtLoc.id;
+        logTgtId = srcLoc.id;
+
+        await upsertShelfQty(tgtLoc.id, curTgt.qty - qty, curTgt.rowId);
+        await upsertShelfQty(srcLoc.id, curSrc.qty + qty, curSrc.rowId);
+      } else if (txType === 'SAYIM') {
+        const targetShelf = srcLoc || tgtLoc;
+        if (!targetShelf) throw new Error('Sayım yapılan raf bilgisi bulunamadı.');
+        const cur = await fetchCurrentQty(targetShelf.id);
+
+        const hasPrevAndNew =
+          tx.previous_qty !== null &&
+          tx.previous_qty !== undefined &&
+          tx.new_qty !== null &&
+          tx.new_qty !== undefined;
+
+        if (!hasPrevAndNew) {
+          throw new Error('Bu sayım kaydında önceki miktar bilgisi olmadığı için otomatik geri alınamıyor.');
+        }
+
+        const netDelta = Number(tx.new_qty) - Number(tx.previous_qty);
+        const restoredQty = cur.qty - netDelta;
+        if (restoredQty < 0) {
+          throw new Error(
+            `Mevcut raf stoğu (${cur.qty}) sonraki işlemler nedeniyle yetersiz olduğundan sayım farkı geri alınamaz.`
+          );
+        }
+
+        logPrevQty = cur.qty;
+        logNewQty = restoredQty;
+        logSrcId = targetShelf.id;
+        logTgtId = targetShelf.id;
+        await upsertShelfQty(targetShelf.id, restoredQty, cur.rowId);
+      } else {
+        throw new Error('Bu hareket türü iptal edilemez.');
+      }
+
+      // Orijinal hareket kaydının notunu işaretle (RLS izin veriyorsa)
+      const oldNote = String(tx.note || '').trim();
+      const updatedOldNote = oldNote
+        ? `${oldNote} • [İPTAL EDİLDİ]`
+        : '[İPTAL EDİLDİ]';
+      await supabase
+        .from('stock_transactions')
+        .update({ note: updatedOldNote })
+        .eq('id', tx.id);
+
+      // Geri alma logunu kaydet
+      const cancelNote = `[İPTAL REF #${tx.id}] ${
+        TX_TYPE_LABELS[txType]?.label || txType
+      } hareketi iptal edildi.`;
+      const reversalRow = buildTransactionRow({
+        txType: 'IPTAL',
+        productId: tx.product_id,
+        quantity: qty,
+        srcLocId: logSrcId,
+        tgtLocId: logTgtId,
+        prevQty: logPrevQty,
+        newQty: logNewQty,
+        txNote: cancelNote,
+      });
+      await supabase.from('stock_transactions').insert(reversalRow);
+
+      setCancelTxModal(null);
+
+      if (onReloadData) {
+        await onReloadData(session?.user?.id);
+      }
+
+      setOperationResultModal({
+        status: 'APPROVED',
+        title: 'İşleminiz Onaylandı',
+        message: `[${product?.sku}] ${product?.name} ürününe ait ${
+          TX_TYPE_LABELS[txType]?.label || txType
+        } hareketi iptal edildi ve raf stoğu geri yüklendi.`,
+      });
+    } catch (err) {
+      setCancelTxModal(null);
+      setFeedback({
+        type: 'error',
+        text: err?.message || 'Hareket iptal edilirken hata oluştu.',
+      });
+    } finally {
+      setCancellingTxId(null);
+    }
+  }
+
+  function openSummaryConfirmationForItems(itemsList) {
+    setConfirmSummaryModal({
+      operation: activeOperation,
+      warehouseCode: activeWarehouseCode,
+      warehouseName: activeWarehouseObj?.name || activeWarehouseCode,
+      note: note.trim(),
+      items: itemsList,
+    });
+  }
+
+  async function handleExecuteOperation(e) {
+    e.preventDefault();
+    if (submitting || activeOperation === 'SORGULA' || activeOperation === 'SON_HAREKETLER') {
+      return;
+    }
+    setFeedback(null);
+
+    if (selectedItems.length === 0) {
+      setFeedback({ type: 'error', text: 'Lütfen işlem listesine en az bir ürün ekleyiniz.' });
+      return;
+    }
+
+    const insufficientItems = [];
+    const validItems = [];
+
+    for (const item of selectedItems) {
+      const prod = productMap.get(item.productId);
+      const qty = Number(item.quantity);
+      const srcLocIdNum = Number(item.sourceLocationId);
+      const tgtLocIdNum = Number(item.targetLocationId);
+      const srcLocObj = locationMap.get(srcLocIdNum);
+      const tgtLocObj = locationMap.get(tgtLocIdNum);
+      const currentShelfQty = getShelfStock(item.productId, srcLocIdNum);
+
+      if (!srcLocObj) {
+        setFeedback({
+          type: 'error',
+          text: `[${prod?.sku}] ${prod?.name} için işlem rafı seçiniz.`,
+        });
+        return;
+      }
+
+      if (activeOperation === 'TRANSFER') {
+        if (!tgtLocObj) {
+          setFeedback({
+            type: 'error',
+            text: `[${prod?.sku}] ${prod?.name} için hedef raf seçiniz.`,
+          });
+          return;
+        }
+        if (String(srcLocIdNum) === String(tgtLocIdNum)) {
+          setFeedback({
+            type: 'error',
+            text: `[${prod?.sku}] ${prod?.name} için kaynak raf ile hedef raf aynı olamaz.`,
+          });
+          return;
+        }
+      }
+
+      const shelfCheck = validateProductShelfAssignment({
+        operation: activeOperation,
+        product: prod,
+        sourceLocation: srcLocObj,
+        targetLocation: tgtLocObj,
+        stocks,
+        allLocations: locations,
+      });
+
+      if (!shelfCheck.valid) {
+        setFeedback({ type: 'error', text: shelfCheck.message });
+        return;
+      }
+
+      if (Number.isNaN(qty) || (activeOperation === 'SAYIM' ? qty < 0 : qty <= 0)) {
+        setFeedback({
+          type: 'error',
+          text: `[${prod?.sku}] ${prod?.name} için geçerli bir miktar giriniz.`,
+        });
+        return;
+      }
+
+      if ((activeOperation === 'CIKIS' || activeOperation === 'TRANSFER') && qty > currentShelfQty) {
+        insufficientItems.push({
+          item,
+          product: prod,
+          shelfCode: srcLocObj.shelf_code,
+          locationId: srcLocIdNum,
+          requestedQty: qty,
+          availableQty: currentShelfQty,
+          missingQty: qty - currentShelfQty,
+        });
+      } else {
+        validItems.push(item);
+      }
+    }
+
+    if (insufficientItems.length > 0) {
+      setInsufficientStockModal({
+        insufficientItems,
+        validItems,
+      });
+      return;
+    }
+
+    // Tüm kontroller geçtiyse doğrudan veritabanına yazmak yerine İşlem Özeti ve Onay Penceresini aç
+    openSummaryConfirmationForItems(validItems);
+  }
+
+  function handleContinueWithValidItems() {
+    if (!insufficientStockModal) return;
+    const { validItems } = insufficientStockModal;
+    setInsufficientStockModal(null);
+
+    if (validItems.length === 0) return;
+
+    setSelectedItems(validItems);
+    openSummaryConfirmationForItems(validItems);
+  }
+
+  function handleRedirectToSupplyOrder() {
+    if (!insufficientStockModal) return;
+    const payload = {
+      warehouseCode: activeWarehouseCode,
+      items: insufficientStockModal.insufficientItems.map((entry) => ({
+        productId: entry.product.id,
+        quantity: String(Math.max(1, entry.missingQty)),
+        locationId: String(entry.locationId),
+      })),
+    };
+
+    setInsufficientStockModal(null);
+
+    if (typeof onNavigateToSupplyOrder === 'function') {
+      onNavigateToSupplyOrder(payload);
+    } else {
+      setFeedback({
+        type: 'error',
+        text: 'Sipariş Ver ekranına yönlendirme bağlantısı tanımlanmamış.',
+      });
+    }
+  }
+
+  // Onay modalında 1. buton: Vazgeç
+  function handleCancelSummaryOperation() {
+    setConfirmSummaryModal(null);
+    setSelectedItems([]);
+    setScanAlert(null);
+    setNote('');
+    setOperationResultModal({
+      status: 'CANCELLED',
+      title: 'İşleminiz İptal Edildi',
+      message: 'Stok işlemi iptal edildi. Veritabanında herhangi bir stok değişikliği yapılmadı.',
+    });
   }
 
   return (
@@ -729,6 +1081,392 @@ export default function StockWorkflow({
             : 'Ürün Seçimi • Barkod Okut'
         }
       />
+
+      {/* İŞLEM ÖZETİ VE 3 BUTONLU ONAY PENCERESİ (VAZGEÇ / DÜZENLE / ONAY) */}
+      {confirmSummaryModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/80 px-4">
+          <div className="w-full max-w-xl bg-white rounded-2xl shadow-2xl border-2 border-slate-800 overflow-hidden max-h-[92vh] overflow-y-auto">
+            <div className="px-5 py-4 bg-slate-900 text-white flex items-center justify-between gap-2">
+              <div>
+                <span className="inline-block px-2 py-0.5 text-[11px] font-bold bg-amber-400 text-slate-950 rounded mb-1">
+                  Son Kontrol • İşlem Özeti
+                </span>
+                <h3 className="text-base font-bold">
+                  {OPERATIONS.find((o) => o.id === confirmSummaryModal.operation)?.label} Özeti
+                </h3>
+              </div>
+              <button
+                type="button"
+                disabled={submitting}
+                onClick={() => setConfirmSummaryModal(null)}
+                className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs font-bold text-slate-200"
+              >
+                ✕
+              </button>
+            </div>
+
+            <div className="p-5 space-y-4">
+              <div className="p-3.5 rounded-xl bg-slate-50 border border-slate-200 grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-xs">
+                <div>
+                  <span className="text-slate-500 block">İşlem Türü</span>
+                  <span className="font-bold text-slate-900">
+                    {OPERATIONS.find((o) => o.id === confirmSummaryModal.operation)?.label}
+                  </span>
+                </div>
+                <div>
+                  <span className="text-slate-500 block">İşlem Yapılan Depo</span>
+                  <span className="font-bold text-slate-900">
+                    {confirmSummaryModal.warehouseName} ({confirmSummaryModal.warehouseCode})
+                  </span>
+                </div>
+                {confirmSummaryModal.note && (
+                  <div className="sm:col-span-2 pt-1 border-t border-slate-200">
+                    <span className="text-slate-500 block">İşlem Notu</span>
+                    <span className="font-semibold text-slate-800">{confirmSummaryModal.note}</span>
+                  </div>
+                )}
+              </div>
+
+              <div className="space-y-2">
+                <div className="text-xs font-bold uppercase text-slate-600">
+                  İşlem Görecek Ürünler ({confirmSummaryModal.items.length} Kalem)
+                </div>
+
+                <div className="space-y-2 max-h-60 overflow-y-auto">
+                  {confirmSummaryModal.items.map((item) => {
+                    const prod = productMap.get(item.productId);
+                    const srcLoc = locationMap.get(Number(item.sourceLocationId));
+                    const tgtLoc = locationMap.get(Number(item.targetLocationId));
+                    const qty = Number(item.quantity);
+                    const currentQty = getShelfStock(item.productId, item.sourceLocationId);
+
+                    let projectedQty = currentQty;
+                    if (confirmSummaryModal.operation === 'GIRIS') projectedQty = currentQty + qty;
+                    else if (confirmSummaryModal.operation === 'CIKIS') projectedQty = currentQty - qty;
+                    else if (confirmSummaryModal.operation === 'TRANSFER') projectedQty = currentQty - qty;
+                    else if (confirmSummaryModal.operation === 'SAYIM') projectedQty = qty;
+
+                    const tgtWarehouseObj = tgtLoc
+                      ? WAREHOUSES.find((w) => w.code === tgtLoc.warehouse_code)
+                      : null;
+
+                    return (
+                      <div
+                        key={`${item.productId}-${item.sourceLocationId}`}
+                        className="p-3 rounded-xl bg-blue-50/50 border border-blue-200 space-y-1"
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-1">
+                          <div className="flex items-center gap-1.5">
+                            <span className="px-2 py-0.5 text-[11px] font-mono font-bold bg-slate-900 text-white rounded">
+                              {prod?.sku}
+                            </span>
+                            <span className="text-xs sm:text-sm font-bold text-slate-900">
+                              {prod?.name}
+                            </span>
+                          </div>
+                          <span className="px-2 py-0.5 text-xs font-bold bg-blue-600 text-white rounded">
+                            {qty} {prod?.unit}
+                          </span>
+                        </div>
+
+                        <div className="text-xs text-slate-700 flex flex-wrap items-center gap-x-3 gap-y-1">
+                          <span>
+                            {confirmSummaryModal.operation === 'TRANSFER' ? 'Kaynak Raf: ' : 'Raf: '}
+                            <strong className="font-mono text-slate-900">
+                              {srcLoc?.shelf_code || '-'}
+                            </strong>
+                          </span>
+
+                          {confirmSummaryModal.operation === 'TRANSFER' && tgtLoc && (
+                            <span>
+                              Hedef:{' '}
+                              <strong className="font-mono text-indigo-800">
+                                {tgtWarehouseObj?.name || tgtLoc.warehouse_code} • Raf{' '}
+                                {tgtLoc.shelf_code}
+                              </strong>
+                            </span>
+                          )}
+
+                          <span>
+                            Raf Stoğu:{' '}
+                            <strong>
+                              {currentQty} → {projectedQty} {prod?.unit}
+                            </strong>
+                          </span>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <div className="grid grid-cols-3 gap-2 pt-3 border-t border-slate-200">
+                <button
+                  type="button"
+                  disabled={submitting}
+                  onClick={handleCancelSummaryOperation}
+                  className="py-2.5 px-3 rounded-xl bg-red-600 hover:bg-red-700 text-white text-xs sm:text-sm font-bold shadow-sm transition"
+                >
+                  Vazgeç
+                </button>
+
+                <button
+                  type="button"
+                  disabled={submitting}
+                  onClick={() => setConfirmSummaryModal(null)}
+                  className="py-2.5 px-3 rounded-xl bg-amber-500 hover:bg-amber-600 text-white text-xs sm:text-sm font-bold shadow-sm transition"
+                >
+                  Düzenle
+                </button>
+
+                <button
+                  type="button"
+                  disabled={submitting}
+                  onClick={() => commitItemsToDatabase(confirmSummaryModal.items)}
+                  className="py-2.5 px-3 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:bg-emerald-400 text-white text-xs sm:text-sm font-bold shadow-sm transition"
+                >
+                  {submitting ? 'Kaydediliyor...' : 'Onay'}
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* İŞLEM SONUCU BİLGİ PENCERESİ ("İŞLEMİNİZ ONAYLANDI" / "İŞLEMİNİZ İPTAL EDİLDİ") */}
+      {operationResultModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/80 px-4">
+          <div
+            className={`w-full max-w-md bg-white rounded-2xl shadow-2xl border-2 overflow-hidden ${
+              operationResultModal.status === 'APPROVED'
+                ? 'border-emerald-400'
+                : 'border-red-300'
+            }`}
+          >
+            <div
+              className={`px-5 py-4 text-white flex items-center justify-between ${
+                operationResultModal.status === 'APPROVED'
+                  ? 'bg-emerald-600'
+                  : 'bg-red-600'
+              }`}
+            >
+              <h3 className="text-base font-bold">{operationResultModal.title}</h3>
+              <button
+                type="button"
+                onClick={() => setOperationResultModal(null)}
+                className="px-2.5 py-1 rounded-lg bg-black/20 hover:bg-black/30 text-xs font-bold"
+              >
+                ✕
+              </button>
+            </div>
+
+            <div className="p-5 space-y-4">
+              <p className="text-xs sm:text-sm font-medium text-slate-700 leading-relaxed">
+                {operationResultModal.message}
+              </p>
+
+              <div className="flex justify-end">
+                <button
+                  type="button"
+                  onClick={() => setOperationResultModal(null)}
+                  className={`px-6 py-2.5 rounded-xl text-white text-xs sm:text-sm font-bold shadow-sm ${
+                    operationResultModal.status === 'APPROVED'
+                      ? 'bg-emerald-600 hover:bg-emerald-700'
+                      : 'bg-slate-900 hover:bg-slate-800'
+                  }`}
+                >
+                  Tamam
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* SON HAREKET İPTAL ONAY PENCERESİ */}
+      {cancelTxModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/80 px-4">
+          <div className="w-full max-w-md bg-white rounded-2xl shadow-2xl border-2 border-red-400 overflow-hidden">
+            <div className="px-5 py-4 bg-red-600 text-white flex items-center justify-between">
+              <h3 className="text-base font-bold">Son Hareketi İptal Et</h3>
+              <button
+                type="button"
+                disabled={cancellingTxId !== null}
+                onClick={() => setCancelTxModal(null)}
+                className="px-2.5 py-1 rounded-lg bg-red-700 hover:bg-red-800 text-xs font-bold"
+              >
+                ✕
+              </button>
+            </div>
+
+            <div className="p-5 space-y-4">
+              <p className="text-xs sm:text-sm text-slate-700">
+                Aşağıdaki stok hareketi geri alınacak ve ilgili rafların stok miktarları işlem öncesindeki değerine döndürülecektir:
+              </p>
+
+              <div className="p-3.5 rounded-xl bg-red-50 border border-red-200 space-y-1.5 text-xs">
+                <div className="flex items-center justify-between">
+                  <span className="font-bold text-red-900">
+                    {TX_TYPE_LABELS[cancelTxModal.txType]?.label || cancelTxModal.txType}
+                  </span>
+                  <span className="font-mono font-bold text-slate-900">
+                    {cancelTxModal.qty} {cancelTxModal.product?.unit}
+                  </span>
+                </div>
+                <div className="font-bold text-slate-900">
+                  [{cancelTxModal.product?.sku}] {cancelTxModal.product?.name}
+                </div>
+                <div className="text-slate-600">
+                  {cancelTxModal.srcLoc && (
+                    <span>
+                      Kaynak/İşlem: {cancelTxModal.srcLoc.warehouse_code} • Raf{' '}
+                      {cancelTxModal.srcLoc.shelf_code}
+                    </span>
+                  )}
+                  {cancelTxModal.srcLoc && cancelTxModal.tgtLoc && ' → '}
+                  {cancelTxModal.tgtLoc && (
+                    <span>
+                      Hedef: {cancelTxModal.tgtLoc.warehouse_code} • Raf{' '}
+                      {cancelTxModal.tgtLoc.shelf_code}
+                    </span>
+                  )}
+                </div>
+              </div>
+
+              <div className="flex items-center justify-end gap-2 pt-1">
+                <button
+                  type="button"
+                  disabled={cancellingTxId !== null}
+                  onClick={() => setCancelTxModal(null)}
+                  className="px-4 py-2 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 text-slate-800 text-xs font-bold"
+                >
+                  Vazgeç
+                </button>
+                <button
+                  type="button"
+                  disabled={cancellingTxId !== null}
+                  onClick={handleConfirmRevertTransaction}
+                  className="px-4 py-2 rounded-xl bg-red-600 hover:bg-red-700 disabled:bg-red-400 text-white text-xs font-bold shadow-sm"
+                >
+                  {cancellingTxId !== null ? 'İptal Ediliyor...' : 'Hareketi İptal Et'}
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* YETERSİZ STOK UYARI PENCERESİ */}
+      {insufficientStockModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/80 px-4">
+          <div className="w-full max-w-lg bg-white rounded-2xl shadow-2xl border-2 border-red-400 overflow-hidden max-h-[92vh] overflow-y-auto">
+            <div className="px-5 py-4 bg-red-600 text-white flex items-center justify-between gap-2">
+              <div>
+                <h3 className="text-base font-bold">Yetersiz Stok Uyarısı</h3>
+                <p className="text-[11px] text-red-100">
+                  {activeWarehouseObj?.name || activeWarehouseCode} •{' '}
+                  {activeOperation === 'TRANSFER' ? 'Depo / Raf Transferi' : 'Stok Çıkışı'}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setInsufficientStockModal(null)}
+                className="px-2.5 py-1 rounded-lg bg-red-700 hover:bg-red-800 text-xs font-bold"
+              >
+                ✕
+              </button>
+            </div>
+
+            <div className="p-5 space-y-4">
+              <p className="text-xs sm:text-sm font-semibold text-slate-800">
+                {insufficientStockModal.insufficientItems.length === 1
+                  ? 'Bu üründen şu an yeteri kadar stok yok:'
+                  : 'Seçilen ürünler arasında şu an yeteri kadar stoğu bulunmayan ürünler var:'}
+              </p>
+
+              <div className="space-y-2 max-h-60 overflow-y-auto">
+                {insufficientStockModal.insufficientItems.map((entry) => (
+                  <div
+                    key={`${entry.product.id}-${entry.locationId}`}
+                    className="p-3 rounded-xl bg-red-50 border border-red-200 space-y-1"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-1">
+                      <div className="flex items-center gap-1.5">
+                        <span className="px-2 py-0.5 text-[11px] font-mono font-bold bg-slate-900 text-white rounded">
+                          {entry.product.sku}
+                        </span>
+                        <span className="text-xs sm:text-sm font-bold text-slate-900">
+                          {entry.product.name}
+                        </span>
+                      </div>
+                      <span className="px-2 py-0.5 text-[11px] font-mono font-bold bg-white border border-red-200 text-red-800 rounded">
+                        Raf: {entry.shelfCode}
+                      </span>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-3 text-xs text-slate-700 pt-0.5">
+                      <span>
+                        Mevcut Stok:{' '}
+                        <strong className="text-slate-900">
+                          {entry.availableQty} {entry.product.unit}
+                        </strong>
+                      </span>
+                      <span>
+                        İstenen:{' '}
+                        <strong className="text-red-700">
+                          {entry.requestedQty} {entry.product.unit}
+                        </strong>
+                      </span>
+                      <span>
+                        Eksik:{' '}
+                        <strong className="text-red-800">
+                          {entry.missingQty} {entry.product.unit}
+                        </strong>
+                      </span>
+                    </div>
+                  </div>
+                ))}
+              </div>
+
+              {insufficientStockModal.validItems.length > 0 && (
+                <div className="p-3 rounded-xl bg-emerald-50 border border-emerald-200 text-xs text-emerald-900">
+                  Listede stok sorunu bulunmayan{' '}
+                  <strong>{insufficientStockModal.validItems.length} adet ürün</strong> daha var.
+                  İsterseniz yalnızca sorunsuz ürünlerle işlemi tamamlayabilirsiniz.
+                </div>
+              )}
+
+              <div className="flex flex-col sm:flex-row flex-wrap items-stretch sm:items-center justify-end gap-2 pt-2 border-t border-slate-100">
+                <button
+                  type="button"
+                  onClick={() => setInsufficientStockModal(null)}
+                  className="px-4 py-2.5 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 text-slate-800 text-xs font-bold"
+                >
+                  İşlemden Vazgeç
+                </button>
+
+                {insufficientStockModal.validItems.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={handleContinueWithValidItems}
+                    className="px-4 py-2.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold shadow-sm"
+                  >
+                    Diğer Ürünlerle İşleme Devam Et ({insufficientStockModal.validItems.length})
+                  </button>
+                )}
+
+                <button
+                  type="button"
+                  onClick={handleRedirectToSupplyOrder}
+                  className="px-4 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold shadow-sm"
+                >
+                  Sipariş Oluştur
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
 
       {notFoundBarcodeModal !== null && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/80 px-4">
@@ -1178,7 +1916,182 @@ export default function StockWorkflow({
         </div>
       )}
 
-      {activeOperation === 'SORGULA' ? (
+      {feedback && (
+        <div
+          className={`p-4 rounded-xl border text-sm font-medium ${
+            feedback.type === 'success'
+              ? 'bg-emerald-50 border-emerald-300 text-emerald-800'
+              : 'bg-red-50 border-red-300 text-red-800'
+          }`}
+        >
+          {feedback.text}
+        </div>
+      )}
+
+      {activeOperation === 'SON_HAREKETLER' ? (
+        <div className="bg-white rounded-xl p-5 shadow-sm border border-slate-200 space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h3 className="text-base font-bold text-slate-900">
+                Son Stok Hareketleri ve İptal İşlemleri
+              </h3>
+              <p className="text-xs text-slate-500">
+                Yanlış depo, raf veya ürün seçimiyle yapılan hareketleri geri alarak raf stoklarını düzeltebilirsiniz.
+              </p>
+            </div>
+            <span className="px-3 py-1 text-xs font-bold bg-purple-100 text-purple-800 rounded-full">
+              {visibleRecentTransactions.length} Hareket
+            </span>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-4 gap-3">
+            <input
+              type="text"
+              value={txSearch}
+              onChange={(e) => setTxSearch(e.target.value)}
+              placeholder="Ürün kodu, adı, raf veya not ara..."
+              className="sm:col-span-2 rounded-lg border border-slate-300 px-3.5 py-2 text-sm focus:border-blue-600 focus:outline-none"
+            />
+
+            <select
+              value={txTypeFilter}
+              onChange={(e) => setTxTypeFilter(e.target.value)}
+              className="rounded-lg border border-slate-300 px-3 py-2 text-sm bg-white focus:border-blue-600 focus:outline-none"
+            >
+              <option value="ALL">Tüm Hareket Türleri</option>
+              <option value="GIRIS">Stok Girişi</option>
+              <option value="CIKIS">Stok Çıkışı</option>
+              <option value="TRANSFER">Transfer</option>
+              <option value="SAYIM">Sayım - Düzeltme</option>
+              <option value="IPTAL">İptal Kayıtları</option>
+            </select>
+
+            {isSupervisor && (
+              <button
+                type="button"
+                onClick={() => setTxAllWarehouses((prev) => !prev)}
+                className={`px-3 py-2 rounded-lg text-xs font-bold border transition ${
+                  txAllWarehouses
+                    ? 'bg-slate-900 text-white border-slate-900'
+                    : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-50'
+                }`}
+              >
+                {txAllWarehouses ? 'Tüm Depolar: Açık' : `Sadece ${activeWarehouseCode}`}
+              </button>
+            )}
+          </div>
+
+          {dataLoading ? (
+            <div className="py-8 text-center text-xs text-slate-500">Hareketler yükleniyor...</div>
+          ) : visibleRecentTransactions.length === 0 ? (
+            <div className="py-8 text-center text-xs text-slate-500 border border-slate-200 rounded-xl">
+              Filtreye uygun stok hareketi bulunamadı.
+            </div>
+          ) : (
+            <div className="space-y-2.5">
+              {visibleRecentTransactions.map((row) => {
+                const typeMeta = TX_TYPE_LABELS[row.txType] || {
+                  label: row.txType || 'İşlem',
+                  badge: 'bg-slate-100 text-slate-700',
+                };
+                const cleanNote = String(row.note || '')
+                  .replace(/\s*•?\s*\[İPTAL EDİLDİ\]/g, '')
+                  .trim();
+
+                return (
+                  <div
+                    key={row.id}
+                    className={`p-3.5 rounded-xl border flex flex-wrap items-center justify-between gap-3 ${
+                      row.isCancelled
+                        ? 'bg-slate-50 border-slate-200 opacity-75'
+                        : 'bg-white border-slate-200 hover:border-slate-300'
+                    }`}
+                  >
+                    <div className="space-y-1">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span
+                          className={`px-2.5 py-0.5 text-[11px] font-bold rounded-full ${typeMeta.badge}`}
+                        >
+                          {typeMeta.label}
+                        </span>
+                        <span className="px-2 py-0.5 text-xs font-mono font-bold bg-slate-900 text-white rounded">
+                          {row.product?.sku}
+                        </span>
+                        <span className="font-bold text-sm text-slate-900">
+                          {row.product?.name}
+                        </span>
+                        <span className="px-2 py-0.5 text-xs font-bold bg-slate-100 text-slate-800 rounded">
+                          {row.quantity} {row.product?.unit}
+                        </span>
+                        {row.isCancelled && (
+                          <span className="px-2 py-0.5 text-[11px] font-bold bg-red-100 text-red-800 rounded-full">
+                            İptal Edildi
+                          </span>
+                        )}
+                      </div>
+
+                      <div className="text-xs text-slate-600 flex flex-wrap items-center gap-x-3 gap-y-0.5">
+                        {row.srcLoc && (
+                          <span>
+                            {row.txType === 'TRANSFER' ? 'Kaynak: ' : 'Depo / Raf: '}
+                            <strong>
+                              {row.srcLoc.warehouse_code} • Raf {row.srcLoc.shelf_code}
+                            </strong>
+                          </span>
+                        )}
+                        {row.tgtLoc && row.txType !== 'SAYIM' && (
+                          <span>
+                            {row.txType === 'TRANSFER' ? 'Hedef: ' : 'Depo / Raf: '}
+                            <strong>
+                              {row.tgtLoc.warehouse_code} • Raf {row.tgtLoc.shelf_code}
+                            </strong>
+                          </span>
+                        )}
+                        {row.created_at && (
+                          <span className="text-slate-400">
+                            {new Date(row.created_at).toLocaleString('tr-TR')}
+                          </span>
+                        )}
+                      </div>
+
+                      {cleanNote && (
+                        <div className="text-[11px] text-slate-500">Not: {cleanNote}</div>
+                      )}
+                    </div>
+
+                    {!row.isReversalRecord && (
+                      <div>
+                        {row.isCancelled ? (
+                          <span className="px-3 py-1.5 rounded-lg bg-slate-200 text-slate-600 text-xs font-bold">
+                            Geri Alındı
+                          </span>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setCancelTxModal({
+                                tx: row,
+                                product: row.product,
+                                srcLoc: row.srcLoc,
+                                tgtLoc: row.tgtLoc,
+                                txType: row.txType,
+                                qty: Number(row.quantity || 0),
+                              })
+                            }
+                            className="px-3.5 py-2 rounded-lg bg-red-600 hover:bg-red-700 text-white text-xs font-bold shadow-sm transition"
+                          >
+                            Hareketi İptal Et
+                          </button>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      ) : activeOperation === 'SORGULA' ? (
         <div className="bg-white rounded-xl p-5 shadow-sm border border-slate-200 space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div>
@@ -1656,18 +2569,6 @@ export default function StockWorkflow({
               className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:border-blue-600 focus:outline-none"
             />
           </div>
-
-          {feedback && (
-            <div
-              className={`p-4 rounded-xl border text-sm font-medium ${
-                feedback.type === 'success'
-                  ? 'bg-emerald-50 border-emerald-300 text-emerald-800'
-                  : 'bg-red-50 border-red-300 text-red-800'
-              }`}
-            >
-              {feedback.text}
-            </div>
-          )}
 
           <button
             type="submit"

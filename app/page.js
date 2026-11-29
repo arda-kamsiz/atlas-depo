@@ -43,6 +43,7 @@ export default function AtlasDepoApp() {
 
   const [activeView, setActiveView] = useState('MENU');
   const [orderStartTab, setOrderStartTab] = useState('MENU');
+  const [prefillSupplyOrder, setPrefillSupplyOrder] = useState(null);
 
   useEffect(() => {
     supabase.auth.getSession().then(({ data: { session } }) => {
@@ -63,6 +64,7 @@ export default function AtlasDepoApp() {
     if (session?.user) {
       setActiveView('MENU');
       setOrderStartTab('MENU');
+      setPrefillSupplyOrder(null);
       loadAllData(session.user.id);
     } else {
       setProfile(null);
@@ -74,6 +76,7 @@ export default function AtlasDepoApp() {
       setPendingOrders([]);
       setActiveView('MENU');
       setOrderStartTab('MENU');
+      setPrefillSupplyOrder(null);
     }
   }, [session]);
 
@@ -135,6 +138,15 @@ export default function AtlasDepoApp() {
 
   async function handleLogout() {
     await supabase.auth.signOut();
+  }
+
+  function handleNavigateToSupplyOrder(payload) {
+    setPrefillSupplyOrder({
+      ...payload,
+      _ts: Date.now(),
+    });
+    setOrderStartTab('SIPARIS_VER');
+    setActiveView('ORDERS');
   }
 
   const isManager = profile?.role === 'yonetici';
@@ -329,6 +341,7 @@ export default function AtlasDepoApp() {
               <button
                 type="button"
                 onClick={() => {
+                  setPrefillSupplyOrder(null);
                   setOrderStartTab('SIPARIS_DURUMU');
                   setActiveView('ORDERS');
                 }}
@@ -383,6 +396,7 @@ export default function AtlasDepoApp() {
                 <button
                   type="button"
                   onClick={() => {
+                    setPrefillSupplyOrder(null);
                     setOrderStartTab('SIPARIS_DURUMU');
                     setActiveView('ORDERS');
                   }}
@@ -428,7 +442,7 @@ export default function AtlasDepoApp() {
               >
                 <div className="space-y-2">
                   <span className="inline-block px-3 py-1 text-xs font-bold bg-blue-100 text-blue-800 rounded-lg">
-                    1. Seçenek
+1. Seçenek
                   </span>
                   <h3 className="text-2xl font-bold text-slate-900">Depo İşlemleri</h3>
                   <p className="text-sm text-slate-600">
@@ -448,7 +462,7 @@ export default function AtlasDepoApp() {
               >
                 <div className="space-y-2">
                   <span className="inline-block px-3 py-1 text-xs font-bold bg-amber-100 text-amber-800 rounded-lg">
-                    2. Seçenek
+2. Seçenek
                   </span>
                   <h3 className="text-2xl font-bold text-slate-900">Raporlar</h3>
                   <p className="text-sm text-slate-600">
@@ -464,6 +478,7 @@ export default function AtlasDepoApp() {
               <button
                 type="button"
                 onClick={() => {
+                  setPrefillSupplyOrder(null);
                   setOrderStartTab('MENU');
                   setActiveView('ORDERS');
                 }}
@@ -472,7 +487,7 @@ export default function AtlasDepoApp() {
                 <div className="space-y-2">
                   <div className="flex items-center justify-between gap-2">
                     <span className="inline-block px-3 py-1 text-xs font-bold bg-emerald-100 text-emerald-800 rounded-lg">
-                      3. Seçenek
+3. Seçenek
                     </span>
                     {pendingOrders.length > 0 && (
                       <span className="px-2.5 py-0.5 text-xs font-bold bg-purple-700 text-white rounded-full">
@@ -500,7 +515,7 @@ export default function AtlasDepoApp() {
                   >
                     <div className="space-y-2">
                       <span className="inline-block px-3 py-1 text-xs font-bold bg-indigo-100 text-indigo-800 rounded-lg">
-                        4. Seçenek
+4. Seçenek
                       </span>
                       <h3 className="text-2xl font-bold text-slate-900">Personel</h3>
                       <p className="text-sm text-slate-600">
@@ -520,7 +535,7 @@ export default function AtlasDepoApp() {
                   >
                     <div className="space-y-2">
                       <span className="inline-block px-3 py-1 text-xs font-bold bg-violet-100 text-violet-800 rounded-lg">
-                        5. Seçenek
+5. Seçenek
                       </span>
                       <h3 className="text-2xl font-bold text-slate-900">Barkod Etiketleri</h3>
                       <p className="text-sm text-slate-600">
@@ -563,7 +578,7 @@ export default function AtlasDepoApp() {
               >
                 <div className="space-y-2">
                   <span className="inline-block px-3 py-1 text-xs font-bold bg-blue-100 text-blue-800 rounded-lg">
-                    1. Seçenek
+1. Seçenek
                   </span>
                   <h3 className="text-2xl font-bold text-slate-900">Depo İşlemleri</h3>
                   <p className="text-sm text-slate-600">
@@ -579,6 +594,7 @@ export default function AtlasDepoApp() {
               <button
                 type="button"
                 onClick={() => {
+                  setPrefillSupplyOrder(null);
                   setOrderStartTab('MENU');
                   setActiveView('ORDERS');
                 }}
@@ -586,7 +602,7 @@ export default function AtlasDepoApp() {
               >
                 <div className="space-y-2">
                   <span className="inline-block px-3 py-1 text-xs font-bold bg-emerald-100 text-emerald-800 rounded-lg">
-                    2. Seçenek
+2. Seçenek
                   </span>
                   <h3 className="text-2xl font-bold text-slate-900">Sipariş İşlemleri</h3>
                   <p className="text-sm text-slate-600">
@@ -630,8 +646,12 @@ export default function AtlasDepoApp() {
             products={products}
             stocks={scopedStocks}
             initialSubView={orderStartTab}
+            prefillSupplyOrder={prefillSupplyOrder}
             onReloadData={() => loadAllData(session.user.id)}
-            onBackToMenu={() => setActiveView('MENU')}
+            onBackToMenu={() => {
+              setPrefillSupplyOrder(null);
+              setActiveView('MENU');
+            }}
           />
         ) : (
           <StockWorkflow
@@ -644,6 +664,7 @@ export default function AtlasDepoApp() {
             dataLoading={dataLoading}
             onReloadData={() => loadAllData(session.user.id)}
             onBackToMenu={() => setActiveView('MENU')}
+            onNavigateToSupplyOrder={handleNavigateToSupplyOrder}
           />
         )}
       </main>
