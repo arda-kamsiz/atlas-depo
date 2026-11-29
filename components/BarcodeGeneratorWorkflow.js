@@ -2,6 +2,8 @@
 
 import { useEffect, useMemo, useRef, useState } from 'react';
 import JsBarcode from 'jsbarcode';
+import { findSimilarProducts, matchesProductQuery } from '@/lib/productSimilarity';
+import SimilarProductsBox from '@/components/SimilarProductsBox';
 
 function Code128Svg({ value, height = 54, width = 2, fontSize = 13 }) {
   const svgRef = useRef(null);
@@ -36,7 +38,6 @@ function Code128Svg({ value, height = 54, width = 2, fontSize = 13 }) {
 export default function BarcodeGeneratorWorkflow({ products = [], onBackToMenu }) {
   const [search, setSearch] = useState('');
   const [selectedCategory, setSelectedCategory] = useState('ALL');
-  // Baskı kuyruğu: { [productId]: copyCount }
   const [printQueue, setPrintQueue] = useState({});
   const [feedback, setFeedback] = useState(null);
 
@@ -48,21 +49,22 @@ export default function BarcodeGeneratorWorkflow({ products = [], onBackToMenu }
   );
 
   const filteredProducts = useMemo(() => {
-    const q = search.trim().toLowerCase();
     return products
       .filter((p) => {
         if (selectedCategory !== 'ALL' && p.category !== selectedCategory) return false;
-        if (!q) return true;
-        return (
-          (p.sku || '').toLowerCase().includes(q) ||
-          (p.name || '').toLowerCase().includes(q) ||
-          (p.brand || '').toLowerCase().includes(q)
-        );
+        return matchesProductQuery(search, p);
       })
       .sort((a, b) => (a.sku || '').localeCompare(b.sku || ''));
   }, [products, search, selectedCategory]);
 
-  // Baskı kuyruğundaki tüm etiketleri kopya sayısı kadar çoğaltılmış düz liste haline getir
+  const similarProducts = useMemo(() => {
+    if (search.trim().length < 2 || filteredProducts.length > 0) return [];
+    const scoped = products.filter(
+      (p) => selectedCategory === 'ALL' || p.category === selectedCategory
+    );
+    return findSimilarProducts(search, scoped);
+  }, [products, selectedCategory, search, filteredProducts.length]);
+
   const printableLabels = useMemo(() => {
     const labels = [];
     Object.entries(printQueue).forEach(([prodIdKey, count]) => {
@@ -176,7 +178,6 @@ export default function BarcodeGeneratorWorkflow({ products = [], onBackToMenu }
 
   return (
     <div className="space-y-5">
-      {/* ÜST NAVİGASYON (YAZDIRMADA GİZLENİR) */}
       <div className="flex flex-wrap items-center justify-between gap-2 print:hidden">
         {onBackToMenu ? (
           <button
@@ -195,7 +196,6 @@ export default function BarcodeGeneratorWorkflow({ products = [], onBackToMenu }
         </span>
       </div>
 
-      {/* BASKI LİSTESİ ÖZETİ VE YAZDIRMA ÇUBUĞU (YAZDIRMADA GİZLENİR) */}
       <div className="bg-white rounded-xl p-5 shadow-sm border border-slate-200 space-y-4 print:hidden">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
@@ -240,7 +240,6 @@ export default function BarcodeGeneratorWorkflow({ products = [], onBackToMenu }
         )}
       </div>
 
-      {/* YAZDIRILABİLİR ETİKET ÖNİZLEME ALANI (HEM EKRANDA HEM YAZICIDA GÖRÜNÜR) */}
       {printableLabels.length > 0 && (
         <div className="bg-white rounded-xl p-5 shadow-sm border-2 border-violet-300 space-y-3 print:border-0 print:shadow-none print:p-0">
           <div className="flex items-center justify-between print:hidden">
@@ -271,19 +270,20 @@ export default function BarcodeGeneratorWorkflow({ products = [], onBackToMenu }
         </div>
       )}
 
-      {/* ÜRÜN KATALOĞU VE CODE-128 SEÇİM LİSTESİ (YAZDIRMADA GİZLENİR) */}
       <div className="bg-white rounded-xl p-5 shadow-sm border border-slate-200 space-y-4 print:hidden">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <h3 className="text-base font-bold text-slate-900">
             Ürün Code-128 Kataloğu ({filteredProducts.length} Ürün)
           </h3>
-          <button
-            type="button"
-            onClick={handleAddAllFiltered}
-            className="px-3.5 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold transition"
-          >
-            + Tüm Listelenenlerden 1&apos;er Etiket Ekle
-          </button>
+          {filteredProducts.length > 0 && (
+            <button
+              type="button"
+              onClick={handleAddAllFiltered}
+              className="px-3.5 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold transition"
+            >
+              + Tüm Listelenenlerden 1&apos;er Etiket Ekle
+            </button>
+          )}
         </div>
 
         <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
@@ -308,74 +308,90 @@ export default function BarcodeGeneratorWorkflow({ products = [], onBackToMenu }
           </select>
         </div>
 
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
-          {filteredProducts.map((prod) => {
-            const copyCount = Number(printQueue[prod.id]) || 0;
-            return (
-              <div
-                key={prod.id}
-                className={`rounded-xl border-2 p-4 flex flex-col justify-between space-y-3 transition ${
-                  copyCount > 0
-                    ? 'border-violet-500 bg-violet-50/30'
-                    : 'border-slate-200 bg-white'
-                }`}
-              >
-                <div>
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="px-2 py-0.5 text-xs font-mono font-bold bg-slate-900 text-white rounded">
-                      {prod.sku}
-                    </span>
-                    <span className="text-[11px] font-medium text-slate-500">{prod.category}</span>
+        {filteredProducts.length === 0 ? (
+          similarProducts.length > 0 ? (
+            <SimilarProductsBox
+              query={search}
+              similarItems={similarProducts}
+              onSelect={(prod) => setSearch(prod.sku)}
+              actionLabel="Bu Ürünü Göster"
+              renderMeta={(prod) => `${prod.brand} • ${prod.category} • Birim: ${prod.unit}`}
+            />
+          ) : (
+            <div className="py-8 text-center text-xs text-slate-500 border border-slate-200 rounded-xl">
+              Arama kriterine uygun veya benzer ürün bulunamadı.
+            </div>
+          )
+        ) : (
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
+            {filteredProducts.map((prod) => {
+              const copyCount = Number(printQueue[prod.id]) || 0;
+              return (
+                <div
+                  key={prod.id}
+                  className={`rounded-xl border-2 p-4 flex flex-col justify-between space-y-3 transition ${
+                    copyCount > 0
+                      ? 'border-violet-500 bg-violet-50/30'
+                      : 'border-slate-200 bg-white'
+                  }`}
+                >
+                  <div>
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="px-2 py-0.5 text-xs font-mono font-bold bg-slate-900 text-white rounded">
+                        {prod.sku}
+                      </span>
+                      <span className="text-[11px] font-medium text-slate-500">{prod.category}</span>
+                    </div>
+                    <div className="font-bold text-sm text-slate-900 mt-1.5">{prod.name}</div>
+                    <div className="text-xs text-slate-500">
+                      {prod.brand} • Birim: {prod.unit}
+                    </div>
                   </div>
-                  <div className="font-bold text-sm text-slate-900 mt-1.5">{prod.name}</div>
-                  <div className="text-xs text-slate-500">
-                    {prod.brand} • Birim: {prod.unit}
+
+                  <div className="bg-white border border-slate-200 rounded-lg py-2 px-1">
+                    <Code128Svg value={prod.sku} height={50} width={1.8} fontSize={12} />
                   </div>
-                </div>
 
-                <div className="bg-white border border-slate-200 rounded-lg py-2 px-1">
-                  <Code128Svg value={prod.sku} height={50} width={1.8} fontSize={12} />
-                </div>
-
-                <div className="flex items-center justify-between gap-2 pt-1">
-                  <button
-                    type="button"
-                    onClick={() => handleDownloadPng(prod)}
-                    className="px-3 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-slate-700 text-xs font-semibold"
-                  >
-                    PNG İndir
-                  </button>
-
-                  <div className="flex items-center gap-1.5">
+                  <div className="flex items-center justify-between gap-2 pt-1">
                     <button
                       type="button"
-                      onClick={() => handleSetCopyCount(prod.id, copyCount - 1)}
-                      disabled={copyCount === 0}
-                      className="w-7 h-7 rounded-lg bg-slate-200 hover:bg-slate-300 disabled:opacity-40 font-bold text-sm text-slate-800"
+                      onClick={() => handleDownloadPng(prod)}
+                      className="px-3 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-slate-700 text-xs font-semibold"
                     >
-                      -
+                      PNG İndir
                     </button>
-                    <input
-                      type="number"
-                      min="0"
-                      max="200"
-                      value={copyCount}
-                      onChange={(e) => handleSetCopyCount(prod.id, e.target.value)}
-                      className="w-12 text-center rounded-lg border border-slate-300 py-1 text-xs font-bold"
-                    />
-                    <button
-                      type="button"
-                      onClick={() => handleSetCopyCount(prod.id, copyCount + 1)}
-                      className="w-7 h-7 rounded-lg bg-violet-600 hover:bg-violet-700 font-bold text-sm text-white"
-                    >
-                      +
-                    </button>
+
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => handleSetCopyCount(prod.id, copyCount - 1)}
+                        disabled={copyCount === 0}
+                        className="w-7 h-7 rounded-lg bg-slate-200 hover:bg-slate-300 disabled:opacity-40 font-bold text-sm text-slate-800"
+                      >
+                        -
+                      </button>
+                      <input
+                        type="number"
+                        min="0"
+                        max="200"
+                        value={copyCount}
+                        onChange={(e) => handleSetCopyCount(prod.id, e.target.value)}
+                        className="w-12 text-center rounded-lg border border-slate-300 py-1 text-xs font-bold"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => handleSetCopyCount(prod.id, copyCount + 1)}
+                        className="w-7 h-7 rounded-lg bg-violet-600 hover:bg-violet-700 font-bold text-sm text-white"
+                      >
+                        +
+                      </button>
+                    </div>
                   </div>
                 </div>
-              </div>
-            );
-          })}
-        </div>
+              );
+            })}
+          </div>
+        )}
       </div>
     </div>
   );
