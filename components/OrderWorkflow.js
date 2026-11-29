@@ -9,6 +9,10 @@ import {
   matchesProductQuery,
   normalizeTurkish,
 } from '@/lib/productSimilarity';
+import {
+  findTargetLocationForProduct,
+  getProductOwnShelfCodes,
+} from '@/lib/shelfRules';
 
 const WAREHOUSES = [
   { code: 'DEPO-1', name: 'Pamukkale Depo', district: 'Pamukkale / Denizli' },
@@ -64,7 +68,6 @@ export default function OrderWorkflow({
   const [orderItems, setOrderItems] = useState([]);
   const [ordersLoading, setOrdersLoading] = useState(false);
 
-  // Sipariş formu durumları
   const [district, setDistrict] = useState('Pamukkale');
   const [selectedWarehouse, setSelectedWarehouse] = useState(
     isPersonnel ? assignedWarehouse : 'DEPO-1'
@@ -73,7 +76,6 @@ export default function OrderWorkflow({
   const [note, setNote] = useState('');
   const [selectedItems, setSelectedItems] = useState([]);
 
-  // Ürün arama & Barkod
   const [productSearch, setProductSearch] = useState('');
   const [selectedCategory, setSelectedCategory] = useState('ALL');
   const [statusSearch, setStatusSearch] = useState('');
@@ -162,7 +164,6 @@ export default function OrderWorkflow({
     return findSimilarProducts(productSearch, scoped);
   }, [products, selectedCategory, productSearch, filteredProducts.length]);
 
-  // Sipariş Durumu listesi ve arama
   const visibleOrders = useMemo(() => {
     const q = normalizeTurkish(statusSearch);
     return orders.filter((ord) => {
@@ -409,20 +410,23 @@ export default function OrderWorkflow({
 
     try {
       const ordItems = itemsByOrderId.get(order.id) || [];
-      const targetLoc =
-        locations.find(
-          (l) =>
-            l.warehouse_code === order.warehouse_code &&
-            !(l.shelf_code || '').startsWith('K')
-        ) || locations.find((l) => l.warehouse_code === order.warehouse_code);
+      const firstProd = ordItems[0] ? productMap.get(ordItems[0].product_id) : null;
+      const firstTargetLoc = firstProd
+        ? findTargetLocationForProduct({
+            product: firstProd,
+            warehouseCode: order.warehouse_code,
+            allLocations: locations,
+            stocks,
+          })
+        : null;
 
       let beforeFirstQty = null;
-      if (nextStatus === 'Tamamlandı' && ordItems.length > 0 && targetLoc) {
+      if (nextStatus === 'Tamamlandı' && ordItems.length > 0 && firstTargetLoc) {
         const { data: beforeRow } = await supabase
           .from('stocks')
           .select('quantity')
           .eq('product_id', ordItems[0].product_id)
-          .eq('location_id', targetLoc.id)
+          .eq('location_id', firstTargetLoc.id)
           .maybeSingle();
         beforeFirstQty = Number(beforeRow?.quantity ?? 0);
       }
@@ -434,19 +438,30 @@ export default function OrderWorkflow({
 
       if (updErr) throw updErr;
 
-      // Eğer veritabanı tetikleyicisi stokları otomatik güncellemediyse uygulama tarafından uygula
-      if (nextStatus === 'Tamamlandı' && ordItems.length > 0 && targetLoc) {
-        const { data: afterRow } = await supabase
-          .from('stocks')
-          .select('quantity')
-          .eq('product_id', ordItems[0].product_id)
-          .eq('location_id', targetLoc.id)
-          .maybeSingle();
+      // Her ürünü kendi belirlenmiş rafına (A1, B1, C1 vb.) işle
+      if (nextStatus === 'Tamamlandı' && ordItems.length > 0) {
+        const { data: afterRow } = firstTargetLoc
+          ? await supabase
+              .from('stocks')
+              .select('quantity')
+              .eq('product_id', ordItems[0].product_id)
+              .eq('location_id', firstTargetLoc.id)
+              .maybeSingle()
+          : { data: null };
         const afterFirstQty = Number(afterRow?.quantity ?? 0);
 
         if (afterFirstQty === beforeFirstQty) {
           const isInbound = String(order.order_type || '').toUpperCase().startsWith('TEDAR');
           for (const it of ordItems) {
+            const prod = productMap.get(it.product_id);
+            const targetLoc = findTargetLocationForProduct({
+              product: prod,
+              warehouseCode: order.warehouse_code,
+              allLocations: locations,
+              stocks,
+            });
+            if (!targetLoc) continue;
+
             const qty = Number(it.quantity || 0);
             const { data: curRow } = await supabase
               .from('stocks')
@@ -476,7 +491,7 @@ export default function OrderWorkflow({
 
       setFeedback({
         type: 'success',
-        text: `${order.order_code} siparişi "${nextStatus}" olarak güncellendi.`,
+        text: `${order.order_code} siparişi "${nextStatus}" olarak güncellendi ve ürünler kendi raflarına işlendi.`,
       });
       await loadOrders();
       if (onReloadData) await onReloadData();
@@ -492,7 +507,6 @@ export default function OrderWorkflow({
 
   return (
     <div className="space-y-5">
-      {/* KAMERA BARKOD OKUYUCU */}
       <BarcodeScannerModal
         isOpen={scannerOpen}
         onClose={() => setScannerOpen(false)}
@@ -500,7 +514,6 @@ export default function OrderWorkflow({
         title="Sipariş Ürün Seçimi • Barkod Okut"
       />
 
-      {/* SİSTEMDE OLMAYAN ÜRÜN UYARISI */}
       {notFoundBarcodeModal !== null && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/80 px-4">
           <div className="w-full max-w-md bg-white rounded-2xl shadow-2xl border-2 border-red-300 overflow-hidden">
@@ -548,7 +561,6 @@ export default function OrderWorkflow({
         </div>
       )}
 
-      {/* BARKODLA BULUNAN ÜRÜN VE MİKTAR SEÇİM PENCERESİ */}
       {scannedProductModal && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/80 px-4">
           <div className="w-full max-w-md bg-white rounded-2xl shadow-2xl border-2 border-emerald-400 overflow-hidden">
@@ -573,8 +585,13 @@ export default function OrderWorkflow({
                   {scannedProductModal.name}
                 </div>
                 <div className="text-xs text-slate-600">
-                  {scannedProductModal.brand} • {scannedProductModal.category} • Kullanılabilir
-                  Stok:{' '}
+                  {scannedProductModal.brand} • Kendi Rafı:{' '}
+                  <strong>
+                    {Array.from(
+                      getProductOwnShelfCodes(scannedProductModal, stocks, locations)
+                    ).join(', ') || '-'}
+                  </strong>{' '}
+                  • Kullanılabilir Stok:{' '}
                   <strong>
                     {warehouseAvailableStockMap.get(scannedProductModal.id) ?? 0}{' '}
                     {scannedProductModal.unit}
@@ -640,7 +657,6 @@ export default function OrderWorkflow({
         </div>
       )}
 
-      {/* ÜST NAVİGASYON */}
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-2">
           {onBackToMenu && (
@@ -668,7 +684,6 @@ export default function OrderWorkflow({
         </div>
       </div>
 
-      {/* SİPARİŞ ALT MENÜSÜ */}
       {subView === 'MENU' ? (
         <div className="grid grid-cols-1 md:grid-cols-3 gap-5">
           {isSupervisor && (
@@ -742,9 +757,6 @@ export default function OrderWorkflow({
           </button>
         </div>
       ) : subView === 'SIPARIS_DURUMU' ? (
-        /* ============================================================
-            SİPARİŞ DURUMU EKRANI
-           ============================================================ */
         <div className="bg-white rounded-xl p-5 shadow-sm border border-slate-200 space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div>
@@ -849,12 +861,18 @@ export default function OrderWorkflow({
                       <div className="flex flex-wrap gap-2">
                         {ordItems.map((it) => {
                           const prod = productMap.get(it.product_id);
+                          const ownShelf = prod
+                            ? Array.from(
+                                getProductOwnShelfCodes(prod, stocks, locations)
+                              ).join(', ')
+                            : '';
                           return (
                             <span
                               key={it.id}
                               className="px-2.5 py-1 rounded-lg bg-white border border-slate-200 text-xs text-slate-700"
                             >
-                              <strong>{prod?.sku || `#${it.product_id}`}</strong> {prod?.name} —{' '}
+                              <strong>{prod?.sku || `#${it.product_id}`}</strong> {prod?.name}
+                              {ownShelf ? ` [Raf: ${ownShelf}]` : ''} —{' '}
                               <strong>
                                 {it.quantity} {prod?.unit || ''}
                               </strong>
@@ -909,9 +927,6 @@ export default function OrderWorkflow({
           )}
         </div>
       ) : (
-        /* ============================================================
-            SİPARİŞ AL / SİPARİŞ VER FORMU
-           ============================================================ */
         <form onSubmit={handleCreateOrder} className="space-y-5">
           <div className="bg-white rounded-xl p-5 shadow-sm border border-slate-200 space-y-4">
             <div className="flex flex-wrap items-center justify-between gap-2">
@@ -1002,7 +1017,6 @@ export default function OrderWorkflow({
             </div>
           </div>
 
-          {/* ÜRÜN SEÇİMİ VE BARKOD / BENZER ÜRÜN ÖNERİSİ */}
           <div className="bg-white rounded-xl p-5 shadow-sm border border-slate-200 space-y-4">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <h3 className="text-base font-bold text-slate-900">Sipariş Ürünleri</h3>
@@ -1019,6 +1033,9 @@ export default function OrderWorkflow({
                   const prod = productMap.get(item.productId);
                   if (!prod) return null;
                   const avail = warehouseAvailableStockMap.get(prod.id) ?? 0;
+                  const ownShelf = Array.from(
+                    getProductOwnShelfCodes(prod, stocks, locations)
+                  ).join(', ');
 
                   return (
                     <div
@@ -1026,11 +1043,16 @@ export default function OrderWorkflow({
                       className="p-3 rounded-lg bg-white border border-slate-200 flex flex-wrap items-center justify-between gap-3"
                     >
                       <div>
-                        <div className="flex items-center gap-2">
+                        <div className="flex flex-wrap items-center gap-2">
                           <span className="px-2 py-0.5 text-xs font-mono font-bold bg-slate-900 text-white rounded">
                             {prod.sku}
                           </span>
                           <span className="font-bold text-sm text-slate-900">{prod.name}</span>
+                          {ownShelf && (
+                            <span className="px-2 py-0.5 text-[11px] font-mono font-bold bg-indigo-50 text-indigo-800 border border-indigo-200 rounded">
+                              Raf: {ownShelf}
+                            </span>
+                          )}
                         </div>
                         <div className="text-xs text-slate-500 mt-0.5">
                           Depo Kullanılabilir Stoğu:{' '}
@@ -1123,14 +1145,19 @@ export default function OrderWorkflow({
                           ? '✓ Eklendi'
                           : '+ Listeye Ekle'
                       }
-                      renderMeta={(prod) => (
-                        <>
-                          {prod.brand} • {prod.category} • Depo Stoğu:{' '}
-                          <strong>
-                            {warehouseAvailableStockMap.get(prod.id) ?? 0} {prod.unit}
-                          </strong>
-                        </>
-                      )}
+                      renderMeta={(prod) => {
+                        const own = Array.from(
+                          getProductOwnShelfCodes(prod, stocks, locations)
+                        ).join(', ');
+                        return (
+                          <>
+                            {prod.brand} • {prod.category} • Raf: <strong>{own || '-'}</strong> • Depo Stoğu:{' '}
+                            <strong>
+                              {warehouseAvailableStockMap.get(prod.id) ?? 0} {prod.unit}
+                            </strong>
+                          </>
+                        );
+                      }}
                     />
                   </div>
                 ) : (
@@ -1142,6 +1169,9 @@ export default function OrderWorkflow({
                 filteredProducts.map((prod) => {
                   const isAdded = selectedItems.some((i) => i.productId === prod.id);
                   const avail = warehouseAvailableStockMap.get(prod.id) ?? 0;
+                  const ownShelf = Array.from(
+                    getProductOwnShelfCodes(prod, stocks, locations)
+                  ).join(', ');
 
                   return (
                     <div
@@ -1151,11 +1181,16 @@ export default function OrderWorkflow({
                       }`}
                     >
                       <div>
-                        <div className="flex items-center gap-2">
+                        <div className="flex flex-wrap items-center gap-2">
                           <span className="px-2 py-0.5 text-xs font-mono font-bold bg-slate-900 text-white rounded">
                             {prod.sku}
                           </span>
                           <span className="font-semibold text-sm text-slate-900">{prod.name}</span>
+                          {ownShelf && (
+                            <span className="px-2 py-0.5 text-[11px] font-mono font-bold bg-indigo-50 text-indigo-800 border border-indigo-200 rounded">
+                              Raf: {ownShelf}
+                            </span>
+                          )}
                         </div>
                         <div className="text-xs text-slate-500 mt-0.5">
                           {prod.brand} • {prod.category} • Kullanılabilir Stok:{' '}

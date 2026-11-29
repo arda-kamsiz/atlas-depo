@@ -9,6 +9,13 @@ import {
   matchesProductQuery,
   normalizeTurkish,
 } from '@/lib/productSimilarity';
+import {
+  filterAllowedSourceLocations,
+  filterAllowedTargetLocations,
+  getCategoryQuarantineShelfCode,
+  getProductOwnShelfCodes,
+  validateProductShelfAssignment,
+} from '@/lib/shelfRules';
 
 const WAREHOUSES = [
   { code: 'DEPO-1', name: 'Pamukkale Depo', district: 'Pamukkale / Denizli' },
@@ -81,11 +88,30 @@ export default function StockWorkflow({
 
   const activeWarehouseObj = WAREHOUSES.find((w) => w.code === activeWarehouseCode);
 
+  const productMap = useMemo(() => new Map(products.map((p) => [p.id, p])), [products]);
+  const locationMap = useMemo(() => new Map(locations.map((l) => [l.id, l])), [locations]);
+
+  const selectedProducts = useMemo(
+    () => selectedItems.map((i) => productMap.get(i.productId)).filter(Boolean),
+    [selectedItems, productMap]
+  );
+
   const activeWarehouseLocations = useMemo(() => {
     return locations
       .filter((l) => l.warehouse_code === activeWarehouseCode)
       .sort((a, b) => (a.shelf_code || '').localeCompare(b.shelf_code || ''));
   }, [locations, activeWarehouseCode]);
+
+  // Seçili ürünlere göre YALNIZCA izin verilen kaynak raflar
+  const availableSourceLocations = useMemo(() => {
+    return filterAllowedSourceLocations({
+      operation: activeOperation,
+      selectedProducts,
+      warehouseLocations: activeWarehouseLocations,
+      stocks,
+      allLocations: locations,
+    });
+  }, [activeOperation, selectedProducts, activeWarehouseLocations, stocks, locations]);
 
   const effectiveTargetWarehouse = targetWarehouse || activeWarehouseCode;
 
@@ -95,33 +121,60 @@ export default function StockWorkflow({
       .sort((a, b) => (a.shelf_code || '').localeCompare(b.shelf_code || ''));
   }, [locations, effectiveTargetWarehouse]);
 
+  const activeSourceLocation = useMemo(
+    () =>
+      availableSourceLocations.find((l) => String(l.id) === String(sourceShelfId)) ||
+      availableSourceLocations[0] ||
+      null,
+    [availableSourceLocations, sourceShelfId]
+  );
+
+  // Seçili ürünlere ve kaynak rafa göre YALNIZCA izin verilen hedef raflar
+  const availableTargetLocations = useMemo(() => {
+    return filterAllowedTargetLocations({
+      selectedProducts,
+      sourceWarehouseCode: activeWarehouseCode,
+      sourceLocation: activeSourceLocation,
+      targetWarehouseCode: effectiveTargetWarehouse,
+      targetWarehouseLocations,
+      stocks,
+      allLocations: locations,
+    });
+  }, [
+    selectedProducts,
+    activeWarehouseCode,
+    activeSourceLocation,
+    effectiveTargetWarehouse,
+    targetWarehouseLocations,
+    stocks,
+    locations,
+  ]);
+
   useEffect(() => {
-    if (activeWarehouseLocations.length > 0) {
-      const exists = activeWarehouseLocations.some((l) => String(l.id) === String(sourceShelfId));
+    if (availableSourceLocations.length > 0) {
+      const exists = availableSourceLocations.some(
+        (l) => String(l.id) === String(sourceShelfId)
+      );
       if (!exists) {
-        setSourceShelfId(String(activeWarehouseLocations[0].id));
+        setSourceShelfId(String(availableSourceLocations[0].id));
       }
     } else {
       setSourceShelfId('');
     }
-  }, [activeWarehouseLocations, sourceShelfId]);
+  }, [availableSourceLocations, sourceShelfId]);
 
   useEffect(() => {
-    if (targetWarehouseLocations.length > 0) {
-      const exists = targetWarehouseLocations.some((l) => String(l.id) === String(targetShelfId));
+    if (availableTargetLocations.length > 0) {
+      const exists = availableTargetLocations.some(
+        (l) => String(l.id) === String(targetShelfId)
+      );
       if (!exists) {
-        const alt =
-          targetWarehouseLocations.find((l) => String(l.id) !== String(sourceShelfId)) ||
-          targetWarehouseLocations[0];
-        setTargetShelfId(String(alt.id));
+        setTargetShelfId(String(availableTargetLocations[0].id));
       }
     } else {
       setTargetShelfId('');
     }
-  }, [targetWarehouseLocations, targetShelfId, sourceShelfId]);
-
-  const productMap = useMemo(() => new Map(products.map((p) => [p.id, p])), [products]);
-  const locationMap = useMemo(() => new Map(locations.map((l) => [l.id, l])), [locations]);
+  }, [availableTargetLocations, targetShelfId]);
 
   const categories = useMemo(
     () => Array.from(new Set(products.map((p) => p.category))),
@@ -154,6 +207,61 @@ export default function StockWorkflow({
     });
     return map;
   }, [activeWarehouseLocations, products, stocks]);
+
+  // Bir ürünün mevcut işlem listesiyle aynı rafa uyumlu olup olmadığını kontrol et
+  const canAddProductToCurrentBatch = useCallback(
+    (candidateProduct) => {
+      if (!candidateProduct) return { allowed: false, reason: 'Geçersiz ürün' };
+
+      const candidateAllowed = filterAllowedSourceLocations({
+        operation: activeOperation,
+        selectedProducts: [...selectedProducts, candidateProduct],
+        warehouseLocations: activeWarehouseLocations,
+        stocks,
+        allLocations: locations,
+      });
+
+      if (candidateAllowed.length === 0) {
+        const own = Array.from(
+          getProductOwnShelfCodes(candidateProduct, stocks, locations)
+        ).join(', ');
+        return {
+          allowed: false,
+          reason: own ? `Farklı Raf (${own})` : 'Bu işlem için uygun raf yok',
+        };
+      }
+
+      if (activeOperation === 'TRANSFER') {
+        const candidateTargets = filterAllowedTargetLocations({
+          selectedProducts: [...selectedProducts, candidateProduct],
+          sourceWarehouseCode: activeWarehouseCode,
+          sourceLocation: candidateAllowed[0],
+          targetWarehouseCode: effectiveTargetWarehouse,
+          targetWarehouseLocations,
+          stocks,
+          allLocations: locations,
+        });
+        if (candidateTargets.length === 0) {
+          return {
+            allowed: false,
+            reason: 'Hedef Raf Uyumsuz',
+          };
+        }
+      }
+
+      return { allowed: true, reason: '' };
+    },
+    [
+      activeOperation,
+      selectedProducts,
+      activeWarehouseLocations,
+      stocks,
+      locations,
+      activeWarehouseCode,
+      effectiveTargetWarehouse,
+      targetWarehouseLocations,
+    ]
+  );
 
   const findProductByCode = useCallback(
     (rawCode) => {
@@ -241,6 +349,39 @@ export default function StockWorkflow({
 
   function handleAddProduct(productId, customQty = null) {
     setFeedback(null);
+    const prod = productMap.get(productId);
+    if (!prod) return;
+
+    const alreadyInList = selectedItems.some((i) => i.productId === productId);
+    if (!alreadyInList) {
+      const check = canAddProductToCurrentBatch(prod);
+      if (!check.allowed) {
+        setFeedback({
+          type: 'error',
+          text: `[${prod.sku}] ${prod.name} bu işlem listesine eklenemez (${check.reason}). Farklı raflardaki ürünleri ayrı işlem olarak kaydedin.`,
+        });
+        return;
+      }
+    }
+
+    // Ürünün kendi rafını otomatik hesapla
+    const allowedSrc = filterAllowedSourceLocations({
+      operation: activeOperation,
+      selectedProducts: [...selectedProducts, prod],
+      warehouseLocations: activeWarehouseLocations,
+      stocks,
+      allLocations: locations,
+    });
+    const targetSrcId =
+      allowedSrc.some((l) => String(l.id) === String(sourceShelfId))
+        ? sourceShelfId
+        : String(allowedSrc[0]?.id || sourceShelfId);
+
+    const prodShelfQty =
+      stocks.find(
+        (s) => s.product_id === productId && String(s.location_id) === String(targetSrcId)
+      )?.quantity ?? 0;
+
     setSelectedItems((prev) => {
       const existing = prev.find((i) => i.productId === productId);
       const parsedCustom = customQty !== null ? Number(customQty) : null;
@@ -260,7 +401,7 @@ export default function StockWorkflow({
         parsedCustom !== null && !Number.isNaN(parsedCustom)
           ? String(parsedCustom)
           : activeOperation === 'SAYIM'
-          ? String(shelfStockMap.get(productId) ?? 0)
+          ? String(prodShelfQty)
           : '1';
       return [...prev, { productId, quantity: defaultQty }];
     });
@@ -294,8 +435,20 @@ export default function StockWorkflow({
       return;
     }
 
-    const initialQty =
-      activeOperation === 'SAYIM' ? String(shelfStockMap.get(matched.id) ?? 0) : '1';
+    const allowedSrc = filterAllowedSourceLocations({
+      operation: activeOperation,
+      selectedProducts: [matched],
+      warehouseLocations: activeWarehouseLocations,
+      stocks,
+      allLocations: locations,
+    });
+    const matchedLocId = allowedSrc[0]?.id || sourceShelfId;
+    const ownShelfQty =
+      stocks.find(
+        (s) => s.product_id === matched.id && String(s.location_id) === String(matchedLocId)
+      )?.quantity ?? 0;
+
+    const initialQty = activeOperation === 'SAYIM' ? String(ownShelfQty) : '1';
     setModalQuantity(initialQty);
     setScannedProductModal({ product: matched, scannedCode: cleanCode, isQueryMode: false });
   }
@@ -403,11 +556,28 @@ export default function StockWorkflow({
 
     const srcLocIdNum = Number(sourceShelfId);
     const tgtLocIdNum = Number(targetShelfId);
+    const srcLocObj = locationMap.get(srcLocIdNum);
+    const tgtLocObj = locationMap.get(tgtLocIdNum);
 
     for (const item of selectedItems) {
       const prod = productMap.get(item.productId);
       const qty = Number(item.quantity);
       const currentShelfQty = shelfStockMap.get(item.productId) ?? 0;
+
+      // Ürün-raf kuralını kesin doğrula
+      const shelfCheck = validateProductShelfAssignment({
+        operation: activeOperation,
+        product: prod,
+        sourceLocation: srcLocObj,
+        targetLocation: tgtLocObj,
+        stocks,
+        allLocations: locations,
+      });
+
+      if (!shelfCheck.valid) {
+        setFeedback({ type: 'error', text: shelfCheck.message });
+        return;
+      }
 
       if (Number.isNaN(qty) || (activeOperation === 'SAYIM' ? qty < 0 : qty <= 0)) {
         setFeedback({
@@ -671,16 +841,21 @@ export default function StockWorkflow({
                     </span>
                   </div>
                   <div>
-                    <span className="text-slate-500 block">Marka / Kategori</span>
-                    <span className="font-bold text-slate-900">
-                      {scannedProductModal.product.brand} • {scannedProductModal.product.category}
+                    <span className="text-slate-500 block">Ürünün Kendi Rafı</span>
+                    <span className="font-mono font-bold text-indigo-700">
+                      {Array.from(
+                        getProductOwnShelfCodes(
+                          scannedProductModal.product,
+                          stocks,
+                          locations
+                        )
+                      ).join(', ') || 'Tanımsız'}
                     </span>
                   </div>
                   <div>
-                    <span className="text-slate-500 block">Seçili Raf Stoğu</span>
-                    <span className="font-bold text-blue-700">
-                      {shelfStockMap.get(scannedProductModal.product.id) ?? 0}{' '}
-                      {scannedProductModal.product.unit}
+                    <span className="text-slate-500 block">Marka / Kategori</span>
+                    <span className="font-bold text-slate-900">
+                      {scannedProductModal.product.brand} • {scannedProductModal.product.category}
                     </span>
                   </div>
                   <div>
@@ -733,16 +908,6 @@ export default function StockWorkflow({
                       </button>
                     </div>
                   </div>
-
-                  {(activeOperation === 'CIKIS' || activeOperation === 'TRANSFER') &&
-                    Number(modalQuantity) >
-                      (shelfStockMap.get(scannedProductModal.product.id) ?? 0) && (
-                      <div className="p-2.5 rounded-lg bg-red-50 border border-red-200 text-xs font-semibold text-red-700">
-                        Uyarı: Girilen miktar seçili raftaki mevcut stoktan (
-                        {shelfStockMap.get(scannedProductModal.product.id) ?? 0}{' '}
-                        {scannedProductModal.product.unit}) fazla.
-                      </div>
-                    )}
 
                   <div className="flex items-center justify-end gap-2 pt-1">
                     <button
@@ -1022,10 +1187,18 @@ export default function StockWorkflow({
         </div>
       ) : (
         <form onSubmit={handleExecuteOperation} className="space-y-5">
+          {/* RAF VE AÇIKLAMA ALANI (ÜRÜN RAFI KİLİTLİ) */}
           <div className="bg-white rounded-xl p-5 shadow-sm border border-slate-200 space-y-4">
-            <h3 className="text-base font-bold text-slate-900">
-              {OPERATIONS.find((o) => o.id === activeOperation)?.label} • Raf ve Açıklama
-            </h3>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h3 className="text-base font-bold text-slate-900">
+                {OPERATIONS.find((o) => o.id === activeOperation)?.label} • Raf ve Açıklama
+              </h3>
+              {selectedProducts.length > 0 && (
+                <span className="px-2.5 py-1 text-[11px] font-bold bg-indigo-50 text-indigo-800 border border-indigo-200 rounded-full">
+                  Yalnızca Seçili Ürünün Kendi Rafları Aktif
+                </span>
+              )}
+            </div>
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
               <div>
@@ -1040,7 +1213,7 @@ export default function StockWorkflow({
                   onChange={(e) => setSourceShelfId(e.target.value)}
                   className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm bg-white font-semibold focus:border-blue-600 focus:outline-none"
                 >
-                  {activeWarehouseLocations.map((loc) => (
+                  {availableSourceLocations.map((loc) => (
                     <option key={loc.id} value={loc.id}>
                       Raf {loc.shelf_code}
                     </option>
@@ -1069,7 +1242,7 @@ export default function StockWorkflow({
 
                   <div>
                     <label className="block text-xs font-semibold text-slate-700 mb-1.5">
-                      Hedef Raf
+                      Hedef Raf (Sadece İzin Verilen Raflar)
                     </label>
                     <select
                       required
@@ -1077,11 +1250,15 @@ export default function StockWorkflow({
                       onChange={(e) => setTargetShelfId(e.target.value)}
                       className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm bg-white font-semibold focus:border-blue-600 focus:outline-none"
                     >
-                      {targetWarehouseLocations.map((loc) => (
-                        <option key={loc.id} value={loc.id}>
-                          Raf {loc.shelf_code}
-                        </option>
-                      ))}
+                      {availableTargetLocations.length === 0 ? (
+                        <option value="">Bu ürün için uygun hedef raf yok</option>
+                      ) : (
+                        availableTargetLocations.map((loc) => (
+                          <option key={loc.id} value={loc.id}>
+                            Raf {loc.shelf_code}
+                          </option>
+                        ))
+                      )}
                     </select>
                   </div>
                 </>
@@ -1102,12 +1279,13 @@ export default function StockWorkflow({
             </div>
           </div>
 
+          {/* ÜRÜN SEÇİMİ */}
           <div className="bg-white rounded-xl p-5 shadow-sm border border-slate-200 space-y-4">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div>
                 <h3 className="text-base font-bold text-slate-900">Ürün Seçimi</h3>
                 <p className="text-xs text-slate-500">
-                  Ürün arayın veya <strong>Barkod Okut</strong> ile ürünü bulup açılan pencereden miktar seçerek listeye ekleyin.
+                  Ürün seçtiğinizde kaynak ve hedef raflar otomatik olarak ürünün kendi rafına kilitlenir.
                 </p>
               </div>
               {selectedItems.length > 0 && (
@@ -1127,6 +1305,9 @@ export default function StockWorkflow({
                   const prod = productMap.get(item.productId);
                   if (!prod) return null;
                   const shelfQty = shelfStockMap.get(prod.id) ?? 0;
+                  const ownShelf = Array.from(
+                    getProductOwnShelfCodes(prod, stocks, locations)
+                  ).join(', ');
 
                   return (
                     <div
@@ -1134,11 +1315,16 @@ export default function StockWorkflow({
                       className="p-3 rounded-lg bg-white border border-slate-200 flex flex-wrap items-center justify-between gap-3"
                     >
                       <div>
-                        <div className="flex items-center gap-2">
+                        <div className="flex flex-wrap items-center gap-2">
                           <span className="px-2 py-0.5 text-xs font-mono font-bold bg-slate-900 text-white rounded">
                             {prod.sku}
                           </span>
                           <span className="font-bold text-sm text-slate-900">{prod.name}</span>
+                          {ownShelf && (
+                            <span className="px-2 py-0.5 text-[11px] font-mono font-bold bg-indigo-100 text-indigo-800 rounded">
+                              Kendi Rafı: {ownShelf}
+                            </span>
+                          )}
                         </div>
                         <div className="text-xs text-slate-500 mt-0.5">
                           Seçili Raf Stoğu:{' '}
@@ -1224,25 +1410,30 @@ export default function StockWorkflow({
                       similarItems={similarProducts}
                       onSelect={(prod) => handleAddProduct(prod.id)}
                       isActionDisabled={(prod) =>
-                        selectedItems.some((i) => i.productId === prod.id)
+                        selectedItems.some((i) => i.productId === prod.id) ||
+                        !canAddProductToCurrentBatch(prod).allowed
                       }
-                      actionLabel={(prod) =>
-                        selectedItems.some((i) => i.productId === prod.id)
-                          ? '✓ Eklendi'
-                          : '+ Listeye Ekle'
-                      }
-                      renderMeta={(prod) => (
-                        <>
-                          {prod.brand} • {prod.category} • Raf Stoğu:{' '}
-                          <strong>
-                            {shelfStockMap.get(prod.id) ?? 0} {prod.unit}
-                          </strong>{' '}
-                          • Depo Toplam:{' '}
-                          <strong>
-                            {warehouseTotalStockMap.get(prod.id) ?? 0} {prod.unit}
-                          </strong>
-                        </>
-                      )}
+                      actionLabel={(prod) => {
+                        if (selectedItems.some((i) => i.productId === prod.id)) return '✓ Eklendi';
+                        const check = canAddProductToCurrentBatch(prod);
+                        return check.allowed ? '+ Listeye Ekle' : check.reason;
+                      }}
+                      renderMeta={(prod) => {
+                        const own = Array.from(
+                          getProductOwnShelfCodes(prod, stocks, locations)
+                        ).join(', ');
+                        const kCode = getCategoryQuarantineShelfCode(prod.category);
+                        return (
+                          <>
+                            {prod.brand} • {prod.category} • Raf:{' '}
+                            <strong>{own || '-'}</strong>
+                            {kCode ? ` (Karantina: ${kCode})` : ''} • Depo Toplam:{' '}
+                            <strong>
+                              {warehouseTotalStockMap.get(prod.id) ?? 0} {prod.unit}
+                            </strong>
+                          </>
+                        );
+                      }}
                     />
                   </div>
                 ) : (
@@ -1253,29 +1444,41 @@ export default function StockWorkflow({
               ) : (
                 filteredProducts.map((prod) => {
                   const isAdded = selectedItems.some((i) => i.productId === prod.id);
-                  const shelfQty = shelfStockMap.get(prod.id) ?? 0;
+                  const batchCheck = isAdded
+                    ? { allowed: true, reason: '' }
+                    : canAddProductToCurrentBatch(prod);
+                  const ownShelf = Array.from(
+                    getProductOwnShelfCodes(prod, stocks, locations)
+                  ).join(', ');
+                  const kCode = getCategoryQuarantineShelfCode(prod.category);
                   const totalWhQty = warehouseTotalStockMap.get(prod.id) ?? 0;
 
                   return (
                     <div
                       key={prod.id}
                       className={`p-3.5 flex flex-wrap items-center justify-between gap-3 ${
-                        isAdded ? 'bg-blue-50/60' : 'hover:bg-slate-50'
+                        isAdded
+                          ? 'bg-blue-50/60'
+                          : !batchCheck.allowed
+                          ? 'bg-slate-50/80 opacity-65'
+                          : 'hover:bg-slate-50'
                       }`}
                     >
                       <div>
-                        <div className="flex items-center gap-2">
+                        <div className="flex flex-wrap items-center gap-2">
                           <span className="px-2 py-0.5 text-xs font-mono font-bold bg-slate-900 text-white rounded">
                             {prod.sku}
                           </span>
                           <span className="font-semibold text-sm text-slate-900">{prod.name}</span>
+                          {ownShelf && (
+                            <span className="px-2 py-0.5 text-[11px] font-mono font-bold bg-indigo-50 text-indigo-800 border border-indigo-200 rounded">
+                              Raf: {ownShelf}
+                            </span>
+                          )}
                         </div>
                         <div className="text-xs text-slate-500 mt-0.5">
-                          {prod.brand} • {prod.category} • Raf Stoğu:{' '}
-                          <strong>
-                            {shelfQty} {prod.unit}
-                          </strong>{' '}
-                          • Depo Toplam:{' '}
+                          {prod.brand} • {prod.category}
+                          {kCode ? ` • Karantina: ${kCode}` : ''} • Depo Toplam:{' '}
                           <strong>
                             {totalWhQty} {prod.unit}
                           </strong>
@@ -1284,15 +1487,21 @@ export default function StockWorkflow({
 
                       <button
                         type="button"
-                        disabled={isAdded}
+                        disabled={isAdded || !batchCheck.allowed}
                         onClick={() => handleAddProduct(prod.id)}
                         className={`px-3.5 py-1.5 rounded-lg text-xs font-bold transition ${
                           isAdded
                             ? 'bg-emerald-100 text-emerald-800 cursor-default'
+                            : !batchCheck.allowed
+                            ? 'bg-slate-200 text-slate-500 cursor-not-allowed'
                             : 'bg-blue-600 hover:bg-blue-700 text-white'
                         }`}
                       >
-                        {isAdded ? '✓ Eklendi' : '+ Listeye Ekle'}
+                        {isAdded
+                          ? '✓ Eklendi'
+                          : !batchCheck.allowed
+                          ? batchCheck.reason
+                          : '+ Listeye Ekle'}
                       </button>
                     </div>
                   );
