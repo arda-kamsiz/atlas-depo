@@ -43,6 +43,27 @@ function playBeepFeedback() {
   }
 }
 
+async function createUniversalBarcodeDetector() {
+  if (typeof window !== 'undefined' && 'BarcodeDetector' in window) {
+    try {
+      const supported =
+        typeof window.BarcodeDetector.getSupportedFormats === 'function'
+          ? await window.BarcodeDetector.getSupportedFormats()
+          : [];
+      if (supported.includes('ean_13') && supported.includes('code_128')) {
+        return new window.BarcodeDetector({ formats: SUPPORTED_FORMATS });
+      }
+    } catch {
+      // Yerleşik API başarısız olursa WASM polyfill'e geç
+    }
+  }
+
+  const { BarcodeDetector: PolyfillDetector } = await import(
+    'barcode-detector/ponyfill'
+  );
+  return new PolyfillDetector({ formats: SUPPORTED_FORMATS });
+}
+
 export default function BarcodeScannerModal({
   isOpen,
   onClose,
@@ -51,8 +72,11 @@ export default function BarcodeScannerModal({
 }) {
   const videoRef = useRef(null);
   const manualInputRef = useRef(null);
+  const fileInputRef = useRef(null);
   const streamRef = useRef(null);
-  const rafRef = useRef(null);
+  const scanTimerRef = useRef(null);
+  const detectorRef = useRef(null);
+  const scanTickRef = useRef(0);
   const hasScannedRef = useRef(false);
 
   const [manualCode, setManualCode] = useState('');
@@ -60,13 +84,15 @@ export default function BarcodeScannerModal({
   const [cameraMessage, setCameraMessage] = useState('');
   const [cameras, setCameras] = useState([]);
   const [selectedDeviceId, setSelectedDeviceId] = useState('');
-  const [torchSupported, setTorchSupported] = useState(false);
   const [torchOn, setTorchOn] = useState(false);
+  const [zoom2x, setZoom2x] = useState(false);
+  const [zoomSupported, setZoomSupported] = useState(false);
+  const [isDecodingImage, setIsDecodingImage] = useState(false);
 
   const stopCamera = useCallback(() => {
-    if (rafRef.current) {
-      cancelAnimationFrame(rafRef.current);
-      rafRef.current = null;
+    if (scanTimerRef.current) {
+      clearTimeout(scanTimerRef.current);
+      scanTimerRef.current = null;
     }
     if (streamRef.current) {
       streamRef.current.getTracks().forEach((track) => track.stop());
@@ -76,7 +102,8 @@ export default function BarcodeScannerModal({
       videoRef.current.srcObject = null;
     }
     setTorchOn(false);
-    setTorchSupported(false);
+    setZoom2x(false);
+    setZoomSupported(false);
   }, []);
 
   const triggerSuccess = useCallback(
@@ -92,23 +119,88 @@ export default function BarcodeScannerModal({
     [onClose, onScanSuccess, stopCamera]
   );
 
+  const detectFromVideoFrame = useCallback(async (videoEl, detector) => {
+    const vw = videoEl.videoWidth;
+    const vh = videoEl.videoHeight;
+    if (!vw || !vh) return null;
+
+    scanTickRef.current += 1;
+    const tick = scanTickRef.current;
+
+    // 1. Öncelik: Ortadaki yeşil barkod çerçevesini yüksek netlikle tara
+    const cropW = Math.floor(vw * 0.82);
+    const cropH = Math.floor(vh * 0.48);
+    const cropX = Math.floor((vw - cropW) / 2);
+    const cropY = Math.floor((vh - cropH) / 2);
+
+    const cropCanvas = document.createElement('canvas');
+    cropCanvas.width = cropW;
+    cropCanvas.height = cropH;
+    const cropCtx = cropCanvas.getContext('2d', { willReadFrequently: true });
+    if (cropCtx) {
+      cropCtx.drawImage(videoEl, cropX, cropY, cropW, cropH, 0, 0, cropW, cropH);
+      const cropCodes = await detector.detect(cropCanvas);
+      if (cropCodes?.length > 0 && cropCodes[0].rawValue) {
+        return cropCodes[0].rawValue;
+      }
+    }
+
+    // 2. Her 2 karede bir tam ekranı tara (çerçeve dışına taşan barkodlar için)
+    if (tick % 2 === 0) {
+      const fullCodes = await detector.detect(videoEl);
+      if (fullCodes?.length > 0 && fullCodes[0].rawValue) {
+        return fullCodes[0].rawValue;
+      }
+    }
+
+    // 3. Her 4 karede bir 90 derece döndürerek tara (dikey tutulan barkodlar için)
+    if (tick % 4 === 0) {
+      const rotCanvas = document.createElement('canvas');
+      rotCanvas.width = vh;
+      rotCanvas.height = vw;
+      const rotCtx = rotCanvas.getContext('2d', { willReadFrequently: true });
+      if (rotCtx) {
+        rotCtx.translate(vh / 2, vw / 2);
+        rotCtx.rotate(Math.PI / 2);
+        rotCtx.drawImage(videoEl, -vw / 2, -vh / 2);
+        const rotCodes = await detector.detect(rotCanvas);
+        if (rotCodes?.length > 0 && rotCodes[0].rawValue) {
+          return rotCodes[0].rawValue;
+        }
+      }
+    }
+
+    return null;
+  }, []);
+
   useEffect(() => {
     if (!isOpen) {
       stopCamera();
       setManualCode('');
+      setCameraMessage('');
       return;
     }
 
     hasScannedRef.current = false;
+    scanTickRef.current = 0;
     setManualCode('');
-
-    const focusTimer = setTimeout(() => {
-      manualInputRef.current?.focus();
-    }, 80);
+    setCameraMessage('');
 
     let cancelled = false;
 
     async function startScanner() {
+      try {
+        if (!detectorRef.current) {
+          detectorRef.current = await createUniversalBarcodeDetector();
+        }
+      } catch {
+        if (!cancelled) {
+          setCameraMessage(
+            'Otomatik barkod motoru yüklenemedi. Fotoğraf arşivinden seçebilir veya kodu manuel girebilirsiniz.'
+          );
+        }
+      }
+
       if (
         typeof navigator === 'undefined' ||
         !navigator.mediaDevices ||
@@ -116,22 +208,28 @@ export default function BarcodeScannerModal({
       ) {
         setCameraStatus('unsupported');
         setCameraMessage(
-          'Bu tarayıcıda kamera akışı kullanılamıyor. El tipi barkod okuyucu veya aşağıdaki giriş alanını kullanabilirsiniz.'
+          'Bu tarayıcıda canlı kamera kullanılamıyor. "Fotoğraf Arşivini Kullan" veya aşağıdaki giriş alanını kullanabilirsiniz.'
         );
         return;
       }
 
       setCameraStatus('starting');
-      setCameraMessage('');
 
       try {
         const constraints = selectedDeviceId
-          ? { video: { deviceId: { exact: selectedDeviceId } }, audio: false }
+          ? {
+              video: {
+                deviceId: { exact: selectedDeviceId },
+                width: { ideal: 1920 },
+                height: { ideal: 1080 },
+              },
+              audio: false,
+            }
           : {
               video: {
                 facingMode: { ideal: 'environment' },
-                width: { ideal: 1280 },
-                height: { ideal: 720 },
+                width: { ideal: 1920 },
+                height: { ideal: 1080 },
               },
               audio: false,
             };
@@ -145,10 +243,27 @@ export default function BarcodeScannerModal({
         streamRef.current = stream;
         const videoTrack = stream.getVideoTracks()[0];
 
-        if (videoTrack && typeof videoTrack.getCapabilities === 'function') {
-          const caps = videoTrack.getCapabilities();
-          setTorchSupported(Boolean(caps?.torch));
+        if (videoTrack && typeof videoTrack.applyConstraints === 'function') {
+          try {
+            await videoTrack.applyConstraints({
+              advanced: [{ focusMode: 'continuous' }],
+            });
+          } catch {
+            // Sürekli odak desteklenmiyorsa yoksay
+          }
         }
+
+        setTimeout(() => {
+          if (cancelled || !videoTrack?.getCapabilities) return;
+          try {
+            const caps = videoTrack.getCapabilities();
+            if (caps?.zoom) {
+              setZoomSupported(true);
+            }
+          } catch {
+            // Yoksay
+          }
+        }, 400);
 
         if (navigator.mediaDevices.enumerateDevices) {
           const allDevices = await navigator.mediaDevices.enumerateDevices();
@@ -163,42 +278,34 @@ export default function BarcodeScannerModal({
 
         setCameraStatus('active');
 
-        if (typeof window !== 'undefined' && 'BarcodeDetector' in window) {
-          let detector;
-          try {
-            detector = new window.BarcodeDetector({ formats: SUPPORTED_FORMATS });
-          } catch {
-            detector = new window.BarcodeDetector();
+        const runDetectionLoop = async () => {
+          if (cancelled || hasScannedRef.current) return;
+          const videoEl = videoRef.current;
+          const detector = detectorRef.current;
+
+          if (videoEl && detector && videoEl.readyState >= 2) {
+            try {
+              const found = await detectFromVideoFrame(videoEl, detector);
+              if (found) {
+                triggerSuccess(found);
+                return;
+              }
+            } catch {
+              // Tek kare okuma hatasını yoksay
+            }
           }
 
-          const detectLoop = async () => {
-            if (cancelled || hasScannedRef.current) return;
-            const videoEl = videoRef.current;
-            if (videoEl && videoEl.readyState >= 2) {
-              try {
-                const barcodes = await detector.detect(videoEl);
-                if (barcodes && barcodes.length > 0 && barcodes[0].rawValue) {
-                  triggerSuccess(barcodes[0].rawValue);
-                  return;
-                }
-              } catch {
-                // Tek kare okuma hatasını yoksay
-              }
-            }
-            rafRef.current = requestAnimationFrame(detectLoop);
-          };
+          if (!cancelled && !hasScannedRef.current) {
+            scanTimerRef.current = setTimeout(runDetectionLoop, 120);
+          }
+        };
 
-          rafRef.current = requestAnimationFrame(detectLoop);
-        } else {
-          setCameraMessage(
-            'Kamera açık. Tarayıcınız yerleşik barkod algılamayı desteklemiyorsa el tipi barkod okuyucu veya aşağıdaki alandan kodu girin.'
-          );
-        }
+        scanTimerRef.current = setTimeout(runDetectionLoop, 200);
       } catch {
         if (!cancelled) {
           setCameraStatus('error');
           setCameraMessage(
-            'Kamera açılamadı veya izin verilmedi. El tipi barkod okuyucu ile okutabilir ya da barkod/SKU kodunu yazabilirsiniz.'
+            'Kamera açılamadı veya izin verilmedi. "Fotoğraf Arşivini Kullan" ile galeriden barkod seçebilir ya da kodu yazabilirsiniz.'
           );
         }
       }
@@ -208,22 +315,61 @@ export default function BarcodeScannerModal({
 
     return () => {
       cancelled = true;
-      clearTimeout(focusTimer);
       stopCamera();
     };
-  }, [isOpen, selectedDeviceId, stopCamera, triggerSuccess]);
+  }, [isOpen, selectedDeviceId, detectFromVideoFrame, stopCamera, triggerSuccess]);
 
   async function handleToggleTorch() {
     const videoTrack = streamRef.current?.getVideoTracks()?.[0];
-    if (!videoTrack) return;
+    if (!videoTrack || typeof videoTrack.applyConstraints !== 'function') {
+      setCameraMessage('Bu cihazda kamera flaşı kontrol edilemiyor.');
+      return;
+    }
+
     const nextState = !torchOn;
     try {
       await videoTrack.applyConstraints({
         advanced: [{ torch: nextState }],
       });
       setTorchOn(nextState);
+      setCameraMessage('');
     } catch {
-      // Flaş açılamadıysa yoksay
+      setCameraMessage(
+        'Bu kamera lensi flaş açmayı desteklemiyor. Arka ana kameraya geçmeyi deneyin.'
+      );
+    }
+  }
+
+  async function handleToggleZoom() {
+    const videoTrack = streamRef.current?.getVideoTracks()?.[0];
+    if (!videoTrack?.getCapabilities) return;
+    const caps = videoTrack.getCapabilities();
+    if (!caps?.zoom) return;
+
+    const nextZoom = !zoom2x;
+    const targetZoom = nextZoom
+      ? Math.min(2, caps.zoom.max || 2)
+      : Math.max(1, caps.zoom.min || 1);
+
+    try {
+      await videoTrack.applyConstraints({
+        advanced: [{ zoom: targetZoom }],
+      });
+      setZoom2x(nextZoom);
+    } catch {
+      // Yakınlaştırma desteklenmiyorsa yoksay
+    }
+  }
+
+  async function handleRefocusTap() {
+    const videoTrack = streamRef.current?.getVideoTracks()?.[0];
+    if (!videoTrack || typeof videoTrack.applyConstraints !== 'function') return;
+    try {
+      await videoTrack.applyConstraints({
+        advanced: [{ focusMode: 'continuous' }],
+      });
+    } catch {
+      // Yoksay
     }
   }
 
@@ -232,6 +378,79 @@ export default function BarcodeScannerModal({
     const currentIndex = cameras.findIndex((c) => c.deviceId === selectedDeviceId);
     const nextIndex = (currentIndex + 1) % cameras.length;
     setSelectedDeviceId(cameras[nextIndex].deviceId);
+  }
+
+  async function handleGalleryFileChange(e) {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+
+    setIsDecodingImage(true);
+    setCameraMessage('');
+
+    try {
+      if (!detectorRef.current) {
+        detectorRef.current = await createUniversalBarcodeDetector();
+      }
+      const detector = detectorRef.current;
+
+      const objectUrl = URL.createObjectURL(file);
+      const img = new Image();
+      img.src = objectUrl;
+
+      await new Promise((resolve, reject) => {
+        img.onload = resolve;
+        img.onerror = reject;
+      });
+
+      let codes = await detector.detect(img);
+
+      // Ham görselde okunamazsa ölçeklenmiş ve 90° döndürülmüş kopyaları dene
+      if (!codes || codes.length === 0) {
+        const maxDim = 1600;
+        const scale = Math.min(1, maxDim / Math.max(img.width, img.height));
+        const w = Math.round(img.width * scale);
+        const h = Math.round(img.height * scale);
+
+        const canvas = document.createElement('canvas');
+        canvas.width = w;
+        canvas.height = h;
+        const ctx = canvas.getContext('2d');
+        if (ctx) {
+          ctx.drawImage(img, 0, 0, w, h);
+          codes = await detector.detect(canvas);
+        }
+
+        if (!codes || codes.length === 0) {
+          const rotCanvas = document.createElement('canvas');
+          rotCanvas.width = h;
+          rotCanvas.height = w;
+          const rotCtx = rotCanvas.getContext('2d');
+          if (rotCtx) {
+            rotCtx.translate(h / 2, w / 2);
+            rotCtx.rotate(Math.PI / 2);
+            rotCtx.drawImage(img, -w / 2, -h / 2, w, h);
+            codes = await detector.detect(rotCanvas);
+          }
+        }
+      }
+
+      URL.revokeObjectURL(objectUrl);
+
+      if (codes && codes.length > 0 && codes[0].rawValue) {
+        triggerSuccess(codes[0].rawValue);
+      } else {
+        setCameraMessage(
+          'Seçilen fotoğrafta barkod algılanamadı. Barkodun net göründüğü bir fotoğraf seçin veya kodu aşağıya yazın.'
+        );
+      }
+    } catch {
+      setCameraMessage(
+        'Fotoğraf işlenirken hata oluştu. Farklı bir görsel seçin veya barkod numarasını yazın.'
+      );
+    } finally {
+      setIsDecodingImage(false);
+    }
   }
 
   function handleManualSubmit(e) {
@@ -244,12 +463,12 @@ export default function BarcodeScannerModal({
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/85 px-4">
-      <div className="w-full max-w-md bg-white rounded-2xl shadow-2xl border border-slate-700 overflow-hidden">
+      <div className="w-full max-w-md bg-white rounded-2xl shadow-2xl border border-slate-700 overflow-hidden max-h-[94vh] overflow-y-auto">
         <div className="px-5 py-4 bg-slate-900 text-white flex items-center justify-between gap-2">
           <div>
             <h3 className="text-base font-bold">{title}</h3>
             <p className="text-[11px] text-slate-300">
-              Kameraya barkodu gösterin veya el tipi okuyucuyla okutun
+              Kameraya barkodu gösterin, fotoğraf arşivinden seçin veya okutun
             </p>
           </div>
           <button
@@ -265,7 +484,10 @@ export default function BarcodeScannerModal({
         </div>
 
         <div className="p-5 space-y-4">
-          <div className="relative w-full h-56 rounded-xl bg-slate-950 overflow-hidden border border-slate-300 flex items-center justify-center">
+          <div
+            onClick={handleRefocusTap}
+            className="relative w-full h-56 rounded-xl bg-slate-950 overflow-hidden border border-slate-300 flex items-center justify-center cursor-pointer"
+          >
             <video
               ref={videoRef}
               playsInline
@@ -285,36 +507,52 @@ export default function BarcodeScannerModal({
 
             {cameraStatus === 'starting' && (
               <div className="text-xs font-semibold text-slate-300 px-4 text-center">
-                Kamera başlatılıyor...
+                Kamera ve barkod okuyucu hazırlanıyor...
               </div>
             )}
 
             {(cameraStatus === 'error' || cameraStatus === 'unsupported') && (
               <div className="text-xs text-slate-200 px-5 text-center leading-relaxed">
-                {cameraMessage}
+                {cameraMessage || 'Kamera kullanılamıyor.'}
               </div>
             )}
 
-            {cameraStatus === 'active' && (cameras.length > 1 || torchSupported) && (
-              <div className="absolute bottom-2.5 right-2.5 flex items-center gap-2">
-                {torchSupported && (
+            {cameraStatus === 'active' && (
+              <div
+                onClick={(e) => e.stopPropagation()}
+                className="absolute bottom-2.5 inset-x-2.5 flex flex-wrap items-center justify-end gap-1.5"
+              >
+                <button
+                  type="button"
+                  onClick={handleToggleTorch}
+                  className={`px-3 py-1.5 rounded-lg text-[11px] font-bold shadow ${
+                    torchOn
+                      ? 'bg-amber-400 text-slate-950'
+                      : 'bg-slate-900/90 text-white border border-slate-600'
+                  }`}
+                >
+                  {torchOn ? 'Flaş Kapat' : 'Flaş Aç'}
+                </button>
+
+                {zoomSupported && (
                   <button
                     type="button"
-                    onClick={handleToggleTorch}
-                    className={`px-2.5 py-1 rounded-lg text-[11px] font-bold shadow ${
-                      torchOn
-                        ? 'bg-amber-400 text-slate-950'
-                        : 'bg-slate-900/85 text-white border border-slate-600'
+                    onClick={handleToggleZoom}
+                    className={`px-2.5 py-1.5 rounded-lg text-[11px] font-bold shadow ${
+                      zoom2x
+                        ? 'bg-blue-600 text-white'
+                        : 'bg-slate-900/90 text-white border border-slate-600'
                     }`}
                   >
-                    {torchOn ? 'Flaş Açık' : 'Flaş'}
+                    {zoom2x ? '2x Yakın' : '1x'}
                   </button>
                 )}
+
                 {cameras.length > 1 && (
                   <button
                     type="button"
                     onClick={handleSwitchCamera}
-                    className="px-2.5 py-1 rounded-lg bg-slate-900/85 text-white border border-slate-600 text-[11px] font-bold shadow"
+                    className="px-2.5 py-1.5 rounded-lg bg-slate-900/90 text-white border border-slate-600 text-[11px] font-bold shadow"
                   >
                     Kamera Değiştir
                   </button>
@@ -323,8 +561,29 @@ export default function BarcodeScannerModal({
             )}
           </div>
 
+          {/* Fotoğraf Arşivini Kullan (Android & iOS Ortak Galeri Seçici) */}
+          <div className="flex items-center gap-2">
+            <input
+              ref={fileInputRef}
+              type="file"
+              accept="image/*"
+              onChange={handleGalleryFileChange}
+              className="hidden"
+            />
+            <button
+              type="button"
+              disabled={isDecodingImage}
+              onClick={() => fileInputRef.current?.click()}
+              className="w-full py-2.5 px-4 rounded-xl border-2 border-slate-300 bg-slate-50 hover:bg-slate-100 text-slate-900 text-xs sm:text-sm font-bold transition flex items-center justify-center gap-2"
+            >
+              {isDecodingImage
+                ? 'Fotoğraftaki Barkod Okunuyor...'
+                : 'Fotoğraf Arşivini Kullan (Galeriden Seç)'}
+            </button>
+          </div>
+
           {cameraStatus === 'active' && cameraMessage && (
-            <div className="p-2.5 rounded-lg bg-amber-50 border border-amber-200 text-[11px] text-amber-900">
+            <div className="p-2.5 rounded-lg bg-amber-50 border border-amber-200 text-[11px] font-medium text-amber-900">
               {cameraMessage}
             </div>
           )}
