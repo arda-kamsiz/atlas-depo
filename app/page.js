@@ -17,9 +17,8 @@ function getRoleDisplayName(role) {
   const r = (role || '').toLowerCase();
   if (r === 'yonetici') return 'Yönetici';
   if (r === 'sorumlu') return 'Depo Sorumlusu';
-  if (r === 'sef') return 'Depo Şefi';
   if (r === 'personel') return 'Depo Personeli';
-  return role || 'Çalışan';
+  return 'Çalışan';
 }
 
 export default function AtlasDepoApp() {
@@ -28,13 +27,11 @@ export default function AtlasDepoApp() {
   const [profiles, setProfiles] = useState([]);
   const [authLoading, setAuthLoading] = useState(true);
 
-  // Giriş formu durumları
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [loginError, setLoginError] = useState('');
   const [loginLoading, setLoginLoading] = useState(false);
 
-  // Veritabanı verileri
   const [locations, setLocations] = useState([]);
   const [products, setProducts] = useState([]);
   const [stocks, setStocks] = useState([]);
@@ -43,7 +40,6 @@ export default function AtlasDepoApp() {
   const [dataLoading, setDataLoading] = useState(false);
   const [dataError, setDataError] = useState('');
 
-  // Ana menü durumu: 'MENU' | 'OPERATIONS' | 'REPORTS' | 'ORDERS' | 'PERSONNEL'
   const [activeView, setActiveView] = useState('MENU');
   const [orderStartTab, setOrderStartTab] = useState('MENU');
 
@@ -143,11 +139,10 @@ export default function AtlasDepoApp() {
   const isManager = profile?.role === 'yonetici';
   const isSupervisor = profile?.role === 'sorumlu';
   const hasFullAccess = isSupervisor || isManager;
-  const isStaff = !hasFullAccess && Boolean(profile);
-  const assignedWarehouse = isStaff ? profile?.assigned_warehouse || '' : '';
+  const isPersonnel = profile?.role === 'personel';
+  const assignedWarehouse = isPersonnel ? profile?.assigned_warehouse || '' : '';
   const assignedWarehouseName = WAREHOUSE_NAMES[assignedWarehouse] || assignedWarehouse;
 
-  // Alt bileşenlere uyumlu rol profili ilet
   const effectiveProfile = useMemo(() => {
     if (!profile) return null;
     if (hasFullAccess) {
@@ -156,24 +151,23 @@ export default function AtlasDepoApp() {
     return { ...profile, role: 'personel' };
   }, [profile, hasFullAccess]);
 
-  // Belirli bir depoya atanmış çalışanlar için veriyi o depoyla sınırla
   const scopedLocations = useMemo(() => {
-    if (isStaff && assignedWarehouse) {
+    if (isPersonnel && assignedWarehouse) {
       return locations.filter((l) => l.warehouse_code === assignedWarehouse);
     }
     return locations;
-  }, [isStaff, assignedWarehouse, locations]);
+  }, [isPersonnel, assignedWarehouse, locations]);
 
   const scopedStocks = useMemo(() => {
-    if (isStaff && assignedWarehouse) {
+    if (isPersonnel && assignedWarehouse) {
       const allowedLocIds = new Set(scopedLocations.map((l) => l.id));
       return stocks.filter((s) => allowedLocIds.has(s.location_id));
     }
     return stocks;
-  }, [isStaff, assignedWarehouse, scopedLocations, stocks]);
+  }, [isPersonnel, assignedWarehouse, scopedLocations, stocks]);
 
   const scopedTransactions = useMemo(() => {
-    if (isStaff && assignedWarehouse) {
+    if (isPersonnel && assignedWarehouse) {
       const allowedLocIds = new Set(scopedLocations.map((l) => l.id));
       return transactions.filter((t) => {
         const srcId = t.source_location_id ?? t.from_location_id;
@@ -182,7 +176,7 @@ export default function AtlasDepoApp() {
       });
     }
     return transactions;
-  }, [isStaff, assignedWarehouse, scopedLocations, transactions]);
+  }, [isPersonnel, assignedWarehouse, scopedLocations, transactions]);
 
   if (authLoading) {
     return (
@@ -192,7 +186,6 @@ export default function AtlasDepoApp() {
     );
   }
 
-  // GİRİŞ EKRANI
   if (!session) {
     return (
       <div className="min-h-screen flex items-center justify-center bg-slate-900 px-4">
@@ -314,7 +307,6 @@ export default function AtlasDepoApp() {
 
   return (
     <div className="min-h-screen bg-slate-100 text-slate-900">
-      {/* Üst Çubuk */}
       <header className="bg-slate-900 text-white sticky top-0 z-20 shadow">
         <div className="max-w-6xl mx-auto px-4 py-3 flex flex-wrap items-center justify-between gap-3">
           <div>
@@ -324,7 +316,7 @@ export default function AtlasDepoApp() {
               <span className="uppercase font-semibold text-amber-300">
                 {getRoleDisplayName(profile?.role)}
               </span>
-              {isStaff && assignedWarehouse && (
+              {isPersonnel && assignedWarehouse && (
                 <span className="ml-2 px-2 py-0.5 text-[11px] font-semibold bg-slate-800 border border-slate-700 rounded text-sky-300">
                   {assignedWarehouseName}
                 </span>
@@ -367,7 +359,6 @@ export default function AtlasDepoApp() {
           </div>
         )}
 
-        {/* YÖNETİCİ VE DEPO SORUMLUSU İLK GİRİŞ EKRANI */}
         {hasFullAccess && activeView === 'MENU' ? (
           <div className="max-w-6xl mx-auto space-y-6 pt-4">
             {pendingOrders.length > 0 && (
@@ -511,7 +502,7 @@ export default function AtlasDepoApp() {
                     </span>
                     <h3 className="text-2xl font-bold text-slate-900">Personel</h3>
                     <p className="text-sm text-slate-600">
-                      Sisteme <strong>Personel Ekle</strong> (Sorumlu, Şef, Personel ve yeni roller), <strong>Personel Çıkar</strong> ve <strong>Personel Bilgileri</strong> ekranından çalışan detaylarını sorgula.
+                      Sisteme <strong>Personel Ekle</strong> (Depo Sorumlusu veya Depo Personeli), görevden ayrılanları <strong>Personel Çıkar</strong> ile kaldır ve <strong>Personel Bilgileri</strong> ekranından çalışan detaylarını sorgula.
                     </p>
                   </div>
 
@@ -522,13 +513,12 @@ export default function AtlasDepoApp() {
               )}
             </div>
           </div>
-        ) : /* DEPO PERSONELİ, ŞEF VE DİĞER ÇALIŞANLARIN GİRİŞ EKRANI */
-        isStaff && activeView === 'MENU' ? (
+        ) : isPersonnel && activeView === 'MENU' ? (
           <div className="max-w-4xl mx-auto space-y-6 pt-4">
             <div className="bg-white rounded-2xl p-6 shadow-sm border border-slate-200">
               <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
                 <span className="inline-block px-3 py-1 text-xs font-semibold bg-sky-100 text-sky-800 rounded-full">
-                  {getRoleDisplayName(profile?.role)} Operasyon Paneli
+                  Depo Personeli Operasyon Paneli
                 </span>
                 {assignedWarehouseName && (
                   <span className="px-3 py-1 text-xs font-bold bg-slate-900 text-white rounded-full">
@@ -538,7 +528,7 @@ export default function AtlasDepoApp() {
               </div>
               <h2 className="text-2xl font-bold text-slate-900">Hoş Geldiniz, Ne Yapmak İstersiniz?</h2>
               <p className="text-sm text-slate-500 mt-1">
-                <strong>{assignedWarehouseName || 'Tüm Depolar'}</strong> için stok işlemleri yapmak üzere <strong>Depo İşlemleri</strong> bölümünü, tedarik talebi oluşturmak ve sipariş durumunu güncellemek için <strong>Sipariş İşlemleri</strong> bölümünü seçin.
+                <strong>{assignedWarehouseName}</strong> için stok işlemleri yapmak üzere <strong>Depo İşlemleri</strong> bölümünü, tedarik talebi oluşturmak ve sipariş durumunu güncellemek için <strong>Sipariş İşlemleri</strong> bölümünü seçin.
               </p>
             </div>
 
@@ -554,7 +544,7 @@ export default function AtlasDepoApp() {
                   </span>
                   <h3 className="text-2xl font-bold text-slate-900">Depo İşlemleri</h3>
                   <p className="text-sm text-slate-600">
-                    <strong>{assignedWarehouseName || 'Depolar'}</strong> için stok girişi, stok çıkışı, depo / raf transferi, sayım-düzeltme ve stok sorgulama işlemlerini gerçekleştirin.
+                    <strong>{assignedWarehouseName}</strong> için stok girişi, stok çıkışı, depo / raf transferi, sayım-düzeltme ve stok sorgulama işlemlerini gerçekleştirin.
                   </p>
                 </div>
 

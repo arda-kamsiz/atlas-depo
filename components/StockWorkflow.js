@@ -1,7 +1,8 @@
 'use client';
 
-import { useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import { supabase } from '@/lib/supabase';
+import BarcodeScannerModal from '@/components/BarcodeScannerModal';
 
 const WAREHOUSES = [
   { code: 'DEPO-1', name: 'Pamukkale Depo', district: 'Pamukkale / Denizli' },
@@ -63,6 +64,9 @@ export default function StockWorkflow({
   const [queryShelfFilter, setQueryShelfFilter] = useState('ALL');
   const [queryOnlyCritical, setQueryOnlyCritical] = useState(false);
 
+  // Barkod okuyucu modal durumu: null | 'OPERATION' | 'QUERY'
+  const [scannerTarget, setScannerTarget] = useState(null);
+
   const [submitting, setSubmitting] = useState(false);
   const [feedback, setFeedback] = useState(null);
 
@@ -71,14 +75,12 @@ export default function StockWorkflow({
 
   const activeWarehouseObj = WAREHOUSES.find((w) => w.code === activeWarehouseCode);
 
-  // Yalnızca kaynak deponun rafları
   const activeWarehouseLocations = useMemo(() => {
     return locations
       .filter((l) => l.warehouse_code === activeWarehouseCode)
       .sort((a, b) => (a.shelf_code || '').localeCompare(b.shelf_code || ''));
   }, [locations, activeWarehouseCode]);
 
-  // Transfer hedef rafları (hem sorumlu hem personel seçilen hedef deponun raflarını seçebilir)
   const effectiveTargetWarehouse = targetWarehouse || activeWarehouseCode;
 
   const targetWarehouseLocations = useMemo(() => {
@@ -87,7 +89,6 @@ export default function StockWorkflow({
       .sort((a, b) => (a.shelf_code || '').localeCompare(b.shelf_code || ''));
   }, [locations, effectiveTargetWarehouse]);
 
-  // Seçili kaynak depoda raf değiştiğinde varsayılan raf ata
   useEffect(() => {
     if (activeWarehouseLocations.length > 0) {
       const exists = activeWarehouseLocations.some((l) => String(l.id) === String(sourceShelfId));
@@ -99,7 +100,6 @@ export default function StockWorkflow({
     }
   }, [activeWarehouseLocations, sourceShelfId]);
 
-  // Hedef depo veya kaynak raf değiştiğinde varsayılan hedef raf ata
   useEffect(() => {
     if (targetWarehouseLocations.length > 0) {
       const exists = targetWarehouseLocations.some((l) => String(l.id) === String(targetShelfId));
@@ -122,7 +122,6 @@ export default function StockWorkflow({
     [products]
   );
 
-  // Seçili kaynak raftaki ürün miktarları
   const shelfStockMap = useMemo(() => {
     const map = new Map();
     if (!sourceShelfId) return map;
@@ -134,7 +133,6 @@ export default function StockWorkflow({
     return map;
   }, [stocks, sourceShelfId]);
 
-  // Aktif kaynak depodaki ürün bazlı toplam kullanılabilir stok (K1-K6 hariç)
   const warehouseTotalStockMap = useMemo(() => {
     const normalLocIds = new Set(
       activeWarehouseLocations
@@ -151,6 +149,22 @@ export default function StockWorkflow({
     return map;
   }, [activeWarehouseLocations, products, stocks]);
 
+  // Barkod veya ürün koduyla tam eşleşen ürünü bul
+  const findProductByCode = useCallback(
+    (rawCode) => {
+      const clean = (rawCode || '').trim().toLowerCase();
+      if (!clean) return null;
+      return (
+        products.find(
+          (p) =>
+            (p.barcode && String(p.barcode).trim().toLowerCase() === clean) ||
+            (p.sku && String(p.sku).trim().toLowerCase() === clean)
+        ) || null
+      );
+    },
+    [products]
+  );
+
   // Filtrelenmiş ürün listesi (işlem ekleme için)
   const filteredProducts = useMemo(() => {
     const q = productSearch.trim().toLowerCase();
@@ -160,6 +174,7 @@ export default function StockWorkflow({
         if (q) {
           return (
             prod.sku.toLowerCase().includes(q) ||
+            (prod.barcode && String(prod.barcode).toLowerCase().includes(q)) ||
             prod.name.toLowerCase().includes(q) ||
             prod.brand.toLowerCase().includes(q)
           );
@@ -196,6 +211,7 @@ export default function StockWorkflow({
         if (q) {
           return (
             row.product.sku.toLowerCase().includes(q) ||
+            (row.product.barcode && String(row.product.barcode).toLowerCase().includes(q)) ||
             row.product.name.toLowerCase().includes(q) ||
             row.product.brand.toLowerCase().includes(q) ||
             (row.location.shelf_code || '').toLowerCase().includes(q)
@@ -219,10 +235,18 @@ export default function StockWorkflow({
     warehouseTotalStockMap,
   ]);
 
-  function handleAddProduct(productId) {
+  function handleAddProduct(productId, incrementIfExists = false) {
     setFeedback(null);
     setSelectedItems((prev) => {
-      if (prev.some((i) => i.productId === productId)) return prev;
+      const existing = prev.find((i) => i.productId === productId);
+      if (existing) {
+        if (!incrementIfExists || activeOperation === 'SAYIM') return prev;
+        return prev.map((i) =>
+          i.productId === productId
+            ? { ...i, quantity: String((Number(i.quantity) || 0) + 1) }
+            : i
+        );
+      }
       const defaultQty =
         activeOperation === 'SAYIM' ? String(shelfStockMap.get(productId) ?? 0) : '1';
       return [...prev, { productId, quantity: defaultQty }];
@@ -239,7 +263,36 @@ export default function StockWorkflow({
     );
   }
 
-  // stock_transactions tablosundaki sütun adlarını mevcut kayıtlardan algıla
+  // Kamera veya el terminali ile okutulan barkodu işle
+  function applyScannedCode(code, mode) {
+    const cleanCode = (code || '').trim();
+    if (!cleanCode) return;
+
+    const matched = findProductByCode(cleanCode);
+
+    if (mode === 'QUERY') {
+      setQuerySearch(matched ? matched.sku : cleanCode);
+      return;
+    }
+
+    if (matched) {
+      setSelectedCategory('ALL');
+      setProductSearch('');
+      handleAddProduct(matched.id, true);
+      setFeedback({
+        type: 'success',
+        text: `Barkod okundu: [${matched.sku}] ${matched.name} işlem listesine eklendi.`,
+      });
+    } else {
+      setSelectedCategory('ALL');
+      setProductSearch(cleanCode);
+      setFeedback({
+        type: 'error',
+        text: `"${cleanCode}" barkoduyla tam eşleşen ürün bulunamadı, arama kutusuna yazıldı.`,
+      });
+    }
+  }
+
   function buildTransactionRow({
     txType,
     productId,
@@ -487,7 +540,19 @@ export default function StockWorkflow({
 
   return (
     <div className="space-y-5">
-      {/* ÜST NAVİGASYON — HER ZAMAN ANA MENÜYE DÖN BUTONU */}
+      {/* KAMERA BARKOD OKUYUCU PENCERESİ */}
+      <BarcodeScannerModal
+        isOpen={scannerTarget !== null}
+        onClose={() => setScannerTarget(null)}
+        onScanSuccess={(decoded) => applyScannedCode(decoded, scannerTarget)}
+        title={
+          scannerTarget === 'QUERY'
+            ? 'Stok Sorgulama • Barkod Okut'
+            : 'Ürün Seçimi • Barkod Okut'
+        }
+      />
+
+      {/* ÜST NAVİGASYON */}
       <div className="flex flex-wrap items-center justify-between gap-2">
         {onBackToMenu ? (
           <button
@@ -508,7 +573,7 @@ export default function StockWorkflow({
         )}
       </div>
 
-      {/* KAYNAK DEPO SEÇİMİ — YALNIZCA DEPO SORUMLUSUNA GÖRÜNÜR, PERSONELDE GİZLİDİR */}
+      {/* KAYNAK DEPO SEÇİMİ */}
       {isSupervisor && (
         <div className="bg-white rounded-xl p-5 shadow-sm border border-slate-200 space-y-3">
           <div>
@@ -585,7 +650,7 @@ export default function StockWorkflow({
                 Stok Sorgulama {activeWarehouseObj ? `• ${activeWarehouseObj.name}` : ''}
               </h3>
               <p className="text-xs text-slate-500">
-                Raf bazlı mevcut ürün miktarlarını ve kritik stok durumlarını inceleyin.
+                Raf bazlı mevcut ürün miktarlarını inceleyin veya barkod okutarak hızlı arama yapın.
               </p>
             </div>
             <span className="px-3 py-1 text-xs font-bold bg-slate-100 text-slate-700 rounded-full">
@@ -594,13 +659,28 @@ export default function StockWorkflow({
           </div>
 
           <div className="grid grid-cols-1 sm:grid-cols-4 gap-3">
-            <input
-              type="text"
-              value={querySearch}
-              onChange={(e) => setQuerySearch(e.target.value)}
-              placeholder="Ürün kodu, adı, marka veya raf ara..."
-              className="sm:col-span-2 rounded-lg border border-slate-300 px-3.5 py-2 text-sm focus:border-blue-600 focus:outline-none"
-            />
+            <div className="sm:col-span-2 flex gap-2">
+              <input
+                type="text"
+                value={querySearch}
+                onChange={(e) => setQuerySearch(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault();
+                    applyScannedCode(querySearch, 'QUERY');
+                  }
+                }}
+                placeholder="Ürün kodu, barkod, adı, marka veya raf ara..."
+                className="flex-1 rounded-lg border border-slate-300 px-3.5 py-2 text-sm focus:border-blue-600 focus:outline-none"
+              />
+              <button
+                type="button"
+                onClick={() => setScannerTarget('QUERY')}
+                className="px-3.5 py-2 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold whitespace-nowrap shadow-sm transition"
+              >
+                Barkod Okut
+              </button>
+            </div>
 
             <select
               value={queryShelfFilter}
@@ -717,7 +797,6 @@ export default function StockWorkflow({
 
               {activeOperation === 'TRANSFER' && (
                 <>
-                  {/* Hedef Depo seçimi hem Sorumlu hem Personel için açıktır */}
                   <div>
                     <label className="block text-xs font-semibold text-slate-700 mb-1.5">
                       Hedef Depo
@@ -770,13 +849,13 @@ export default function StockWorkflow({
             </div>
           </div>
 
-          {/* ÜRÜN SEÇİMİ */}
+          {/* ÜRÜN SEÇİMİ VE BARKOD OKUTMA */}
           <div className="bg-white rounded-xl p-5 shadow-sm border border-slate-200 space-y-4">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div>
                 <h3 className="text-base font-bold text-slate-900">Ürün Seçimi</h3>
                 <p className="text-xs text-slate-500">
-                  Seçili raftaki mevcut bakiyelere göre işlem uygulanacak ürünleri ekleyin.
+                  Ürün arayın veya <strong>Barkod Okut</strong> ile kameradan / barkod okuyucudan doğrudan listeye ekleyin.
                 </p>
               </div>
               {selectedItems.length > 0 && (
@@ -845,13 +924,28 @@ export default function StockWorkflow({
             )}
 
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-              <input
-                type="text"
-                value={productSearch}
-                onChange={(e) => setProductSearch(e.target.value)}
-                placeholder="Ürün kodu (KHV001), ürün adı veya marka ara..."
-                className="sm:col-span-2 rounded-lg border border-slate-300 px-3.5 py-2 text-sm focus:border-blue-600 focus:outline-none"
-              />
+              <div className="sm:col-span-2 flex gap-2">
+                <input
+                  type="text"
+                  value={productSearch}
+                  onChange={(e) => setProductSearch(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      e.preventDefault();
+                      applyScannedCode(productSearch, 'OPERATION');
+                    }
+                  }}
+                  placeholder="Ürün kodu (KHV001), barkod, ürün adı veya marka ara..."
+                  className="flex-1 rounded-lg border border-slate-300 px-3.5 py-2 text-sm focus:border-blue-600 focus:outline-none"
+                />
+                <button
+                  type="button"
+                  onClick={() => setScannerTarget('OPERATION')}
+                  className="px-3.5 py-2 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold whitespace-nowrap shadow-sm transition"
+                >
+                  Barkod Okut
+                </button>
+              </div>
               <select
                 value={selectedCategory}
                 onChange={(e) => setSelectedCategory(e.target.value)}

@@ -14,9 +14,7 @@ const WAREHOUSE_MAP = Object.fromEntries(WAREHOUSES.map((w) => [w.code, w]));
 
 const ROLE_OPTIONS = [
   { value: 'personel', label: 'Depo Personeli' },
-  { value: 'sef', label: 'Depo Şefi' },
   { value: 'sorumlu', label: 'Depo Sorumlusu' },
-  { value: 'CUSTOM', label: '+ Yeni Rol Tanımla (Diğer)' },
 ];
 
 const TABS = [
@@ -26,21 +24,18 @@ const TABS = [
 ];
 
 function formatRoleLabel(role) {
-  if (!role) return 'Belirtilmemiş';
-  const r = role.toLowerCase();
+  const r = (role || '').toLowerCase();
   if (r === 'yonetici') return 'Yönetici';
   if (r === 'sorumlu') return 'Depo Sorumlusu';
-  if (r === 'sef') return 'Depo Şefi';
   if (r === 'personel') return 'Depo Personeli';
-  return role.charAt(0).toUpperCase() + role.slice(1);
+  return 'Belirtilmemiş';
 }
 
 function getRoleBadgeStyle(role) {
   const r = (role || '').toLowerCase();
   if (r === 'sorumlu') return 'bg-amber-100 text-amber-800';
-  if (r === 'sef') return 'bg-purple-100 text-purple-800';
   if (r === 'personel') return 'bg-sky-100 text-sky-800';
-  return 'bg-teal-100 text-teal-800';
+  return 'bg-slate-100 text-slate-800';
 }
 
 export default function PersonnelWorkflow({
@@ -53,8 +48,7 @@ export default function PersonnelWorkflow({
 
   // Personel Ekle form alanları
   const [fullName, setFullName] = useState('');
-  const [selectedRoleOption, setSelectedRoleOption] = useState('personel');
-  const [customRoleName, setCustomRoleName] = useState('');
+  const [selectedRole, setSelectedRole] = useState('personel');
   const [assignedWarehouse, setAssignedWarehouse] = useState('DEPO-1');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
@@ -76,23 +70,12 @@ export default function PersonnelWorkflow({
 
   const [feedback, setFeedback] = useState(null);
 
-  // Yönetici dışındaki tüm çalışanlar (sorumlu, şef, personel ve sonradan eklenen roller)
   const employeeList = useMemo(() => {
     return profiles
-      .filter((p) => p.role !== 'yonetici')
+      .filter((p) => p.role === 'sorumlu' || p.role === 'personel')
       .sort((a, b) => (a.full_name || '').localeCompare(b.full_name || '', 'tr'));
   }, [profiles]);
 
-  // Mevcut çalışanlardaki benzersiz roller (filtre açılır menüsü için)
-  const availableRoles = useMemo(() => {
-    const set = new Set(['sorumlu', 'sef', 'personel']);
-    employeeList.forEach((p) => {
-      if (p.role) set.add(p.role.toLowerCase());
-    });
-    return Array.from(set);
-  }, [employeeList]);
-
-  // Çalışan bazlı stok işlem sayısı
   const txCountByUser = useMemo(() => {
     const map = new Map();
     transactions.forEach((tx) => {
@@ -104,11 +87,11 @@ export default function PersonnelWorkflow({
     return map;
   }, [transactions]);
 
-  function handleRoleOptionChange(newOption) {
-    setSelectedRoleOption(newOption);
-    if (newOption === 'sorumlu') {
+  function handleRoleChange(newRole) {
+    setSelectedRole(newRole);
+    if (newRole === 'sorumlu') {
       setAssignedWarehouse('');
-    } else if (newOption === 'personel' && !assignedWarehouse) {
+    } else if (newRole === 'personel' && !assignedWarehouse) {
       setAssignedWarehouse('DEPO-1');
     }
   }
@@ -135,7 +118,6 @@ export default function PersonnelWorkflow({
         (p.email || '').toLowerCase().includes(q) ||
         (p.phone || '').toLowerCase().includes(q) ||
         roleLabel.includes(q) ||
-        roleVal.includes(q) ||
         whName.includes(q)
       );
     });
@@ -160,7 +142,6 @@ export default function PersonnelWorkflow({
         (p.email || '').toLowerCase().includes(q) ||
         (p.phone || '').toLowerCase().includes(q) ||
         roleLabel.includes(q) ||
-        roleVal.includes(q) ||
         whName.includes(q)
       );
     });
@@ -178,10 +159,6 @@ export default function PersonnelWorkflow({
 
     const trimmedName = fullName.trim();
     const trimmedEmail = email.trim().toLowerCase();
-    const resolvedRole =
-      selectedRoleOption === 'CUSTOM'
-        ? customRoleName.trim().toLowerCase()
-        : selectedRoleOption;
 
     if (!trimmedName || !trimmedEmail || password.length < 6) {
       setFeedback({
@@ -191,15 +168,7 @@ export default function PersonnelWorkflow({
       return;
     }
 
-    if (!resolvedRole || resolvedRole === 'yonetici') {
-      setFeedback({
-        type: 'error',
-        text: 'Lütfen geçerli bir çalışan görevi / rolü giriniz.',
-      });
-      return;
-    }
-
-    if (resolvedRole === 'personel' && !assignedWarehouse) {
+    if (selectedRole === 'personel' && !assignedWarehouse) {
       setFeedback({
         type: 'error',
         text: 'Depo Personeli rolü için görevli olduğu depoyu seçmelisiniz.',
@@ -227,7 +196,7 @@ export default function PersonnelWorkflow({
         options: {
           data: {
             full_name: trimmedName,
-            role: resolvedRole,
+            role: selectedRole,
             assigned_warehouse: assignedWarehouse || null,
           },
         },
@@ -244,14 +213,14 @@ export default function PersonnelWorkflow({
         p_user_id: newUserId,
         p_full_name: trimmedName,
         p_email: trimmedEmail,
-        p_role: resolvedRole,
+        p_role: selectedRole,
         p_assigned_warehouse: assignedWarehouse || null,
         p_phone: phone.trim() || null,
       });
 
       if (rpcError) throw rpcError;
 
-      const roleText = formatRoleLabel(resolvedRole);
+      const roleText = formatRoleLabel(selectedRole);
       const whText = assignedWarehouse
         ? WAREHOUSE_MAP[assignedWarehouse]?.name || assignedWarehouse
         : 'Tüm Depolar (Genel Yetki)';
@@ -262,7 +231,6 @@ export default function PersonnelWorkflow({
       });
 
       setFullName('');
-      setCustomRoleName('');
       setEmail('');
       setPassword('');
       setPhone('');
@@ -313,7 +281,6 @@ export default function PersonnelWorkflow({
 
   return (
     <div className="space-y-5">
-      {/* ÜST NAVİGASYON */}
       <div className="flex flex-wrap items-center justify-between gap-2">
         {onBackToMenu ? (
           <button
@@ -332,7 +299,6 @@ export default function PersonnelWorkflow({
         </span>
       </div>
 
-      {/* SEKMELER */}
       <div className="bg-white rounded-xl p-4 shadow-sm border border-slate-200">
         <div className="flex flex-wrap gap-2">
           {TABS.map((tab) => {
@@ -371,9 +337,6 @@ export default function PersonnelWorkflow({
         </div>
       )}
 
-      {/* ============================================================
-          1. PERSONEL EKLE (SORUMLU, ŞEF, PERSONEL VE YENİ ROLLER)
-         ============================================================ */}
       {activeTab === 'EKLE' && (
         <form
           onSubmit={handleAddPersonnel}
@@ -382,15 +345,13 @@ export default function PersonnelWorkflow({
           <div>
             <h3 className="text-base font-bold text-slate-900">Yeni Çalışan Ekle</h3>
             <p className="text-xs text-slate-500 mt-0.5">
-              Depo Sorumlusu, Depo Şefi, Depo Personeli veya yeni bir görev tanımıyla çalışan oluşturun.
+              Depo Sorumlusu veya Depo Personeli rolüyle yeni çalışan hesabı oluşturun.
             </p>
           </div>
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
             <div>
-              <label className="block text-xs font-semibold text-slate-700 mb-1.5">
-                Ad Soyad
-              </label>
+              <label className="block text-xs font-semibold text-slate-700 mb-1.5">Ad Soyad</label>
               <input
                 type="text"
                 required
@@ -406,8 +367,8 @@ export default function PersonnelWorkflow({
                 Görevi / Rolü
               </label>
               <select
-                value={selectedRoleOption}
-                onChange={(e) => handleRoleOptionChange(e.target.value)}
+                value={selectedRole}
+                onChange={(e) => handleRoleChange(e.target.value)}
                 className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm bg-white font-semibold focus:border-indigo-600 focus:outline-none"
               >
                 {ROLE_OPTIONS.map((opt) => (
@@ -418,22 +379,6 @@ export default function PersonnelWorkflow({
               </select>
             </div>
 
-            {selectedRoleOption === 'CUSTOM' && (
-              <div className="sm:col-span-2">
-                <label className="block text-xs font-semibold text-slate-700 mb-1.5">
-                  Yeni Rol / Görev Adı
-                </label>
-                <input
-                  type="text"
-                  required
-                  value={customRoleName}
-                  onChange={(e) => setCustomRoleName(e.target.value)}
-                  placeholder="Örn: sevkiyat, kalite, vardiya_amiri"
-                  className="w-full rounded-lg border border-indigo-300 bg-indigo-50/40 px-3.5 py-2 text-sm focus:border-indigo-600 focus:outline-none"
-                />
-              </div>
-            )}
-
             <div>
               <label className="block text-xs font-semibold text-slate-700 mb-1.5">
                 Görevli Olduğu Depo
@@ -443,7 +388,7 @@ export default function PersonnelWorkflow({
                 onChange={(e) => setAssignedWarehouse(e.target.value)}
                 className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm bg-white font-semibold focus:border-indigo-600 focus:outline-none"
               >
-                {selectedRoleOption !== 'personel' && (
+                {selectedRole === 'sorumlu' && (
                   <option value="">Tüm Depolar (Genel Yetki)</option>
                 )}
                 {WAREHOUSES.map((w) => (
@@ -507,9 +452,6 @@ export default function PersonnelWorkflow({
         </form>
       )}
 
-      {/* ============================================================
-          2. PERSONEL ÇIKAR
-         ============================================================ */}
       {activeTab === 'CIKAR' && (
         <div className="bg-white rounded-xl p-5 sm:p-6 shadow-sm border border-slate-200 space-y-4">
           <div>
@@ -533,11 +475,8 @@ export default function PersonnelWorkflow({
               className="rounded-lg border border-slate-300 px-3 py-2 text-sm bg-white focus:border-indigo-600 focus:outline-none"
             >
               <option value="ALL">Tüm Görevler</option>
-              {availableRoles.map((r) => (
-                <option key={r} value={r}>
-                  {formatRoleLabel(r)}
-                </option>
-              ))}
+              <option value="sorumlu">Depo Sorumlusu</option>
+              <option value="personel">Depo Personeli</option>
             </select>
             <select
               value={removeWarehouseFilter}
@@ -594,9 +533,7 @@ export default function PersonnelWorkflow({
 
                     {isConfirming ? (
                       <div className="flex items-center gap-2">
-                        <span className="text-xs font-semibold text-red-700">
-                          Emin misiniz?
-                        </span>
+                        <span className="text-xs font-semibold text-red-700">Emin misiniz?</span>
                         <button
                           type="button"
                           disabled={isDeleting}
@@ -631,9 +568,6 @@ export default function PersonnelWorkflow({
         </div>
       )}
 
-      {/* ============================================================
-          3. PERSONEL BİLGİLERİ
-         ============================================================ */}
       {activeTab === 'BILGILER' && (
         <div className="space-y-4">
           <div className="bg-white rounded-xl p-5 sm:p-6 shadow-sm border border-slate-200 space-y-4">
@@ -658,11 +592,8 @@ export default function PersonnelWorkflow({
                 className="rounded-lg border border-slate-300 px-3 py-2 text-sm bg-white focus:border-indigo-600 focus:outline-none"
               >
                 <option value="ALL">Tüm Görevler</option>
-                {availableRoles.map((r) => (
-                  <option key={r} value={r}>
-                    {formatRoleLabel(r)}
-                  </option>
-                ))}
+                <option value="sorumlu">Depo Sorumlusu</option>
+                <option value="personel">Depo Personeli</option>
               </select>
               <select
                 value={infoWarehouseFilter}
@@ -685,7 +616,6 @@ export default function PersonnelWorkflow({
               </div>
             ) : (
               <div className="grid grid-cols-1 lg:grid-cols-5 gap-4">
-                {/* Sol Liste: Eşleşen Çalışanlar */}
                 <div className="lg:col-span-2 border border-slate-200 rounded-xl divide-y divide-slate-100 max-h-96 overflow-y-auto">
                   {filteredInfoList.map((person) => {
                     const wh = WAREHOUSE_MAP[person.assigned_warehouse];
@@ -721,7 +651,6 @@ export default function PersonnelWorkflow({
                   })}
                 </div>
 
-                {/* Sağ Panel: Seçili Çalışan Detay Kartı */}
                 {selectedPerson && (
                   <div className="lg:col-span-3 border-2 border-indigo-200 bg-indigo-50/30 rounded-xl p-5 space-y-4">
                     <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 pb-3">
@@ -748,7 +677,7 @@ export default function PersonnelWorkflow({
                       <div className="bg-white p-3 rounded-lg border border-slate-200">
                         <div className="text-[11px] font-semibold text-slate-500">Görevi / Rolü</div>
                         <div className="font-bold text-slate-900 mt-0.5">
-                          {formatRoleLabel(selectedPerson.role)} ({selectedPerson.role})
+                          {formatRoleLabel(selectedPerson.role)}
                         </div>
                       </div>
 
