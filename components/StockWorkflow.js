@@ -1,6 +1,6 @@
 'use client';
 
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { supabase } from '@/lib/supabase';
 import BarcodeScannerModal from '@/components/BarcodeScannerModal';
 import SimilarProductsBox from '@/components/SimilarProductsBox';
@@ -15,6 +15,11 @@ import {
   getProductNormalShelfCodes,
   validateProductShelfAssignment,
 } from '@/lib/shelfRules';
+import {
+  notifyInsufficientStock,
+  notifyTransferApprovalRequested,
+  notifyWatchersOnStockReplenished,
+} from '@/lib/notifications';
 
 const WAREHOUSES = [
   { code: 'DEPO-1', name: 'Pamukkale Depo', district: 'Pamukkale / Denizli' },
@@ -39,6 +44,13 @@ const TX_TYPE_LABELS = {
   IPTAL: { label: 'İptal Kaydı', badge: 'bg-slate-200 text-slate-700' },
 };
 
+function generateBatchKey() {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID();
+  }
+  return `op-${Date.now()}-${Math.random().toString(36).slice(2, 11)}`;
+}
+
 export default function StockWorkflow({
   session,
   profile,
@@ -47,6 +59,7 @@ export default function StockWorkflow({
   stocks = [],
   transactions = [],
   dataLoading = false,
+  initialOperation = null,
   onReloadData,
   onBackToMenu,
   onNavigateToSupplyOrder,
@@ -54,12 +67,35 @@ export default function StockWorkflow({
   const isSupervisor = profile?.role === 'sorumlu';
   const isPersonnel = profile?.role === 'personel';
   const assignedWarehouse = isPersonnel ? profile?.assigned_warehouse || '' : '';
+  const currentUserId = session?.user?.id || null;
+  const currentUserEmail = session?.user?.email || null;
+  const currentUserName = profile?.full_name || currentUserEmail || 'Kullanıcı';
 
   const [selectedWarehouse, setSelectedWarehouse] = useState(
     isPersonnel ? assignedWarehouse : 'DEPO-1'
   );
   const [activeOperation, setActiveOperation] = useState('GIRIS');
   const [note, setNote] = useState('');
+
+  useEffect(() => {
+    if (!initialOperation) return;
+    const targetOp =
+      typeof initialOperation === 'string'
+        ? initialOperation
+        : initialOperation.op;
+    if (targetOp) {
+      setActiveOperation(targetOp);
+      setSelectedItems([]);
+      setScanAlert(null);
+      setFeedback(null);
+    }
+  }, [initialOperation]);
+
+  useEffect(() => {
+    if (typeof window !== 'undefined') {
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    }
+  }, [activeOperation]);
 
   useEffect(() => {
     if (isPersonnel && assignedWarehouse) {
@@ -75,7 +111,6 @@ export default function StockWorkflow({
   const [queryShelfFilter, setQueryShelfFilter] = useState('ALL');
   const [queryOnlyCritical, setQueryOnlyCritical] = useState(false);
 
-  // Son hareketler filtreleri
   const [txSearch, setTxSearch] = useState('');
   const [txTypeFilter, setTxTypeFilter] = useState('ALL');
   const [txAllWarehouses, setTxAllWarehouses] = useState(false);
@@ -91,21 +126,18 @@ export default function StockWorkflow({
   const [notFoundBarcodeModal, setNotFoundBarcodeModal] = useState(null);
   const [scanAlert, setScanAlert] = useState(null);
 
-  // Yetersiz stok uyarı modalı
   const [insufficientStockModal, setInsufficientStockModal] = useState(null);
-
-  // İşlem özeti ve 3 butonlu onay penceresi (Vazgeç / Düzenle / Onay)
   const [confirmSummaryModal, setConfirmSummaryModal] = useState(null);
-
-  // Sonuç penceresi ("İşleminiz Onaylandı" / "İşleminiz İptal Edildi")
   const [operationResultModal, setOperationResultModal] = useState(null);
 
-  // Son hareketlerden iptal onay penceresi
   const [cancelTxModal, setCancelTxModal] = useState(null);
   const [cancellingTxId, setCancellingTxId] = useState(null);
 
   const [submitting, setSubmitting] = useState(false);
   const [feedback, setFeedback] = useState(null);
+
+  const commitLockRef = useRef(false);
+  const revertLockRef = useRef(false);
 
   const activeWarehouseCode =
     isPersonnel && assignedWarehouse ? assignedWarehouse : selectedWarehouse;
@@ -255,7 +287,6 @@ export default function StockWorkflow({
     return findSimilarProducts(querySearch, products);
   }, [products, querySearch, queryStockRows.length]);
 
-  // İptal edilmiş hareket ID'lerini tespit et (hem not içindeki etiketten hem iptal kayıtlarından)
   const cancelledTxIdSet = useMemo(() => {
     const set = new Set();
     transactions.forEach((tx) => {
@@ -275,7 +306,7 @@ export default function StockWorkflow({
     const q = normalizeTurkish(txSearch);
     return transactions
       .map((tx) => {
-        const txType = String(tx.transaction_type || tx.type || '').toUpperCase();
+        const txType = String(tx.tx_type || tx.transaction_type || tx.type || '').toUpperCase();
         const srcId = tx.source_location_id ?? tx.from_location_id ?? null;
         const tgtId = tx.target_location_id ?? tx.to_location_id ?? null;
         const srcLoc = srcId ? locationMap.get(Number(srcId)) : null;
@@ -545,187 +576,242 @@ export default function StockWorkflow({
     }
   }
 
-  function buildTransactionRow({
-    txType,
-    productId,
-    quantity,
-    srcLocId,
-    tgtLocId,
-    prevQty,
-    newQty,
-    txNote,
-  }) {
-    const sample = transactions[0] || {};
-    const row = {
-      product_id: productId,
-      quantity,
-    };
+  // Onay modalından "Onay" tıklandığında veritabanına işleyen veya personel depolar arası transferinde onay isteği gönderen fonksiyon
+  async function commitItemsToDatabase(summaryPayload) {
+    const itemsToProcess = summaryPayload?.items;
+    const batchKey = summaryPayload?.batchIdempotencyKey || generateBatchKey();
+    const opType = summaryPayload?.operation || activeOperation;
+    const opNote = summaryPayload?.note ?? note.trim();
 
-    if ('type' in sample && !('transaction_type' in sample)) {
-      row.type = txType;
-    } else {
-      row.transaction_type = txType;
-    }
-
-    if ('from_location_id' in sample && !('source_location_id' in sample)) {
-      row.from_location_id = srcLocId;
-    } else {
-      row.source_location_id = srcLocId;
-    }
-
-    if ('to_location_id' in sample && !('target_location_id' in sample)) {
-      row.to_location_id = tgtLocId;
-    } else {
-      row.target_location_id = tgtLocId;
-    }
-
-    if ('previous_qty' in sample || Object.keys(sample).length === 0) {
-      row.previous_qty = prevQty;
-    }
-    if ('new_qty' in sample || Object.keys(sample).length === 0) {
-      row.new_qty = newQty;
-    }
-    if ('note' in sample || Object.keys(sample).length === 0) {
-      row.note = txNote || null;
-    }
-
-    const userId = session?.user?.id || null;
-    if ('user_id' in sample && !('created_by' in sample)) {
-      row.user_id = userId;
-    } else if ('performed_by' in sample && !('created_by' in sample)) {
-      row.performed_by = userId;
-    } else {
-      row.created_by = userId;
-    }
-
-    return row;
-  }
-
-  // Onay modalından "Onay" tıklandığında veritabanına işleyen fonksiyon
-  async function commitItemsToDatabase(itemsToProcess) {
     if (!itemsToProcess || itemsToProcess.length === 0) return;
+    if (commitLockRef.current || submitting) return;
+
+    commitLockRef.current = true;
     setSubmitting(true);
 
     try {
+      // Personel başka bir depoya transfer yapıyorsa stoğu hemen düşme; hedef depo personeline onay bildirimi gönder
+      if (isPersonnel && opType === 'TRANSFER') {
+        const crossWarehouseItems = itemsToProcess.filter((it) => {
+          const tgtLoc = locationMap.get(Number(it.targetLocationId));
+          return tgtLoc && tgtLoc.warehouse_code !== activeWarehouseCode;
+        });
+
+        const sameWarehouseItems = itemsToProcess.filter((it) => {
+          const tgtLoc = locationMap.get(Number(it.targetLocationId));
+          return !tgtLoc || tgtLoc.warehouse_code === activeWarehouseCode;
+        });
+
+        if (crossWarehouseItems.length > 0) {
+          const groupedByTargetWh = new Map();
+          crossWarehouseItems.forEach((it) => {
+            const tgtLoc = locationMap.get(Number(it.targetLocationId));
+            const tgtWh = tgtLoc?.warehouse_code || '';
+            const arr = groupedByTargetWh.get(tgtWh) || [];
+            arr.push(it);
+            groupedByTargetWh.set(tgtWh, arr);
+          });
+
+          const targetNames = [];
+
+          for (const [tgtWhCode, groupItems] of groupedByTargetWh.entries()) {
+            const tgtWhName =
+              WAREHOUSES.find((w) => w.code === tgtWhCode)?.name || tgtWhCode;
+            targetNames.push(tgtWhName);
+
+            const requestId = `TRF-${Date.now().toString().slice(-6)}-${tgtWhCode}`;
+            const formattedItems = groupItems.map((it) => {
+              const prod = productMap.get(it.productId);
+              const srcLoc = locationMap.get(Number(it.sourceLocationId));
+              const tgtLoc = locationMap.get(Number(it.targetLocationId));
+              return {
+                productId: it.productId,
+                productSku: prod?.sku || '',
+                productName: prod?.name || '',
+                unit: prod?.unit || 'Adet',
+                quantity: Number(it.quantity),
+                sourceLocationId: Number(it.sourceLocationId),
+                sourceShelfCode: srcLoc?.shelf_code || '-',
+                targetLocationId: Number(it.targetLocationId),
+                targetShelfCode: tgtLoc?.shelf_code || '-',
+              };
+            });
+
+            await notifyTransferApprovalRequested({
+              requestId,
+              batchIdempotencyKey: batchKey,
+              requesterId: currentUserId,
+              requesterName: currentUserName,
+              requesterEmail: currentUserEmail,
+              requesterRole: profile?.role || 'personel',
+              sourceWarehouseCode: activeWarehouseCode,
+              sourceWarehouseName: activeWarehouseObj?.name || activeWarehouseCode,
+              targetWarehouseCode: tgtWhCode,
+              targetWarehouseName: tgtWhName,
+              note: opNote,
+              items: formattedItems,
+            });
+          }
+
+          // Aynı listede kendi deposu içi raf transferi de varsa onları hemen uygula
+          for (const item of sameWarehouseItems) {
+            const prod = productMap.get(item.productId);
+            const qty = Number(item.quantity);
+            const srcLocIdNum = Number(item.sourceLocationId);
+            const tgtLocIdNum = Number(item.targetLocationId);
+            const itemIdempotencyKey = `${batchKey}:${item.productId}:${srcLocIdNum}:${tgtLocIdNum}`;
+
+            const { data: rpcResult, error: rpcErr } = await supabase.rpc(
+              'execute_stock_movement',
+              {
+                p_idempotency_key: itemIdempotencyKey,
+                p_tx_type: 'TRANSFER',
+                p_product_id: item.productId,
+                p_source_location_id: srcLocIdNum,
+                p_target_location_id: tgtLocIdNum,
+                p_quantity: qty,
+                p_note: opNote || null,
+                p_performed_by: currentUserId,
+                p_performer_email: currentUserEmail,
+                p_performer_role: profile?.role || null,
+              }
+            );
+            if (rpcErr) throw rpcErr;
+
+            if (rpcResult?.status !== 'duplicate' && qty > 0 && prod) {
+              const newTgtQty = Number(
+                rpcResult?.new_tgt_qty ?? getShelfStock(item.productId, tgtLocIdNum) + qty
+              );
+              await notifyWatchersOnStockReplenished({
+                productId: prod.id,
+                productSku: prod.sku,
+                productName: prod.name,
+                unit: prod.unit,
+                warehouseCode: activeWarehouseCode,
+                warehouseName: activeWarehouseObj?.name || activeWarehouseCode,
+                newStockQty: newTgtQty,
+                updatedById: currentUserId,
+                updatedByName: currentUserName,
+              });
+            }
+          }
+
+          setConfirmSummaryModal(null);
+          setSelectedItems([]);
+          setScanAlert(null);
+          setNote('');
+
+          if (onReloadData) {
+            await onReloadData(session?.user?.id);
+          }
+
+          setOperationResultModal({
+            status: 'PENDING_APPROVAL',
+            title: 'İşlem Talebiniz Alınmıştır',
+            message: `İşlem talebiniz alınmıştır, ${targetNames.join(
+              ', '
+            )} personeli tarafından onaylanınca size bildirim ile haber verilecektir.`,
+          });
+          return;
+        }
+      }
+
       for (const item of itemsToProcess) {
+        const prod = productMap.get(item.productId);
         const qty = Number(item.quantity);
         const srcLocIdNum = Number(item.sourceLocationId);
         const tgtLocIdNum = Number(item.targetLocationId);
-        const prevSrcQty = getShelfStock(item.productId, srcLocIdNum);
 
-        if (activeOperation === 'GIRIS') {
-          const newQty = prevSrcQty + qty;
-          const existingRow = stocks.find(
-            (s) => s.product_id === item.productId && s.location_id === srcLocIdNum
-          );
+        const itemIdempotencyKey = `${batchKey}:${item.productId}:${srcLocIdNum || 0}:${
+          opType === 'TRANSFER' ? tgtLocIdNum || 0 : 0
+        }`;
 
-          if (existingRow) {
-            const { error } = await supabase
-              .from('stocks')
-              .update({ quantity: newQty })
-              .eq('product_id', item.productId)
-              .eq('location_id', srcLocIdNum);
-            if (error) throw error;
-          } else {
-            const { error } = await supabase
-              .from('stocks')
-              .insert({ product_id: item.productId, location_id: srcLocIdNum, quantity: newQty });
-            if (error) throw error;
+        const finalNote =
+          opType === 'SAYIM'
+            ? opNote || 'Sayım - düzeltme işlemi'
+            : opNote || null;
+
+        const { data: rpcResult, error: rpcErr } = await supabase.rpc(
+          'execute_stock_movement',
+          {
+            p_idempotency_key: itemIdempotencyKey,
+            p_tx_type: opType,
+            p_product_id: item.productId,
+            p_source_location_id: opType === 'GIRIS' ? null : srcLocIdNum,
+            p_target_location_id:
+              opType === 'GIRIS'
+                ? srcLocIdNum
+                : opType === 'TRANSFER'
+                ? tgtLocIdNum
+                : opType === 'SAYIM'
+                ? srcLocIdNum
+                : null,
+            p_quantity: qty,
+            p_note: finalNote,
+            p_performed_by: currentUserId,
+            p_performer_email: currentUserEmail,
+            p_performer_role: profile?.role || null,
           }
+        );
 
-          const txRow = buildTransactionRow({
-            txType: 'GIRIS',
-            productId: item.productId,
-            quantity: qty,
-            srcLocId: null,
-            tgtLocId: srcLocIdNum,
-            prevQty: prevSrcQty,
-            newQty,
-            txNote: note.trim(),
+        if (rpcErr) throw rpcErr;
+
+        if (rpcResult?.status === 'duplicate') {
+          continue;
+        }
+
+        const prevQtyFromDb = Number(rpcResult?.previous_qty ?? 0);
+        const newQtyFromDb = Number(rpcResult?.new_qty ?? 0);
+
+        if (opType === 'GIRIS' && qty > 0 && prod) {
+          await notifyWatchersOnStockReplenished({
+            productId: prod.id,
+            productSku: prod.sku,
+            productName: prod.name,
+            unit: prod.unit,
+            warehouseCode: activeWarehouseCode,
+            warehouseName: activeWarehouseObj?.name || activeWarehouseCode,
+            newStockQty: newQtyFromDb,
+            updatedById: currentUserId,
+            updatedByName: currentUserName,
           });
-          await supabase.from('stock_transactions').insert(txRow);
-        } else if (activeOperation === 'CIKIS') {
-          const newQty = prevSrcQty - qty;
-          const { error } = await supabase
-            .from('stocks')
-            .update({ quantity: newQty })
-            .eq('product_id', item.productId)
-            .eq('location_id', srcLocIdNum);
-          if (error) throw error;
-
-          const txRow = buildTransactionRow({
-            txType: 'CIKIS',
-            productId: item.productId,
-            quantity: qty,
-            srcLocId: srcLocIdNum,
-            tgtLocId: null,
-            prevQty: prevSrcQty,
-            newQty,
-            txNote: note.trim(),
-          });
-          await supabase.from('stock_transactions').insert(txRow);
-        } else if (activeOperation === 'TRANSFER') {
-          const { data: transferRes, error: transferErr } = await supabase.rpc(
-            'execute_stock_transfer',
-            {
-              p_product_id: item.productId,
-              p_source_location_id: srcLocIdNum,
-              p_target_location_id: tgtLocIdNum,
-              p_quantity: qty,
-            }
-          );
-          if (transferErr) throw transferErr;
-
-          const newSrcQty = Number(transferRes?.new_src_qty ?? prevSrcQty - qty);
-
-          const txRow = buildTransactionRow({
-            txType: 'TRANSFER',
-            productId: item.productId,
-            quantity: qty,
-            srcLocId: srcLocIdNum,
-            tgtLocId: tgtLocIdNum,
-            prevQty: prevSrcQty,
-            newQty: newSrcQty,
-            txNote: note.trim(),
-          });
-          const { error: txErr } = await supabase.from('stock_transactions').insert(txRow);
-          if (txErr) throw txErr;
-        } else if (activeOperation === 'SAYIM') {
-          const diff = qty - prevSrcQty;
-          const existingRow = stocks.find(
-            (s) => s.product_id === item.productId && s.location_id === srcLocIdNum
+        } else if (opType === 'TRANSFER' && qty > 0 && prod) {
+          const tgtLocObj = locationMap.get(tgtLocIdNum);
+          const tgtWhCode = tgtLocObj?.warehouse_code || activeWarehouseCode;
+          const tgtWhName =
+            WAREHOUSES.find((w) => w.code === tgtWhCode)?.name || tgtWhCode;
+          const newTgtQty = Number(
+            rpcResult?.new_tgt_qty ?? getShelfStock(item.productId, tgtLocIdNum) + qty
           );
 
-          if (existingRow) {
-            const { error } = await supabase
-              .from('stocks')
-              .update({ quantity: qty })
-              .eq('product_id', item.productId)
-              .eq('location_id', srcLocIdNum);
-            if (error) throw error;
-          } else {
-            const { error } = await supabase
-              .from('stocks')
-              .insert({ product_id: item.productId, location_id: srcLocIdNum, quantity: qty });
-            if (error) throw error;
-          }
-
-          const txRow = buildTransactionRow({
-            txType: 'SAYIM',
-            productId: item.productId,
-            quantity: Math.abs(diff),
-            srcLocId: srcLocIdNum,
-            tgtLocId: srcLocIdNum,
-            prevQty: prevSrcQty,
-            newQty: qty,
-            txNote: note.trim() || `Sayım farkı: ${diff >= 0 ? `+${diff}` : diff}`,
+          await notifyWatchersOnStockReplenished({
+            productId: prod.id,
+            productSku: prod.sku,
+            productName: prod.name,
+            unit: prod.unit,
+            warehouseCode: tgtWhCode,
+            warehouseName: tgtWhName,
+            newStockQty: newTgtQty,
+            updatedById: currentUserId,
+            updatedByName: currentUserName,
           });
-          await supabase.from('stock_transactions').insert(txRow);
+        } else if (opType === 'SAYIM' && newQtyFromDb > prevQtyFromDb && prod) {
+          await notifyWatchersOnStockReplenished({
+            productId: prod.id,
+            productSku: prod.sku,
+            productName: prod.name,
+            unit: prod.unit,
+            warehouseCode: activeWarehouseCode,
+            warehouseName: activeWarehouseObj?.name || activeWarehouseCode,
+            newStockQty: newQtyFromDb,
+            updatedById: currentUserId,
+            updatedByName: currentUserName,
+          });
         }
       }
 
       const opLabel =
-        OPERATIONS.find((o) => o.id === activeOperation)?.label || 'Stok İşlemi';
+        OPERATIONS.find((o) => o.id === opType)?.label || 'Stok İşlemi';
 
       setConfirmSummaryModal(null);
       setSelectedItems([]);
@@ -748,18 +834,34 @@ export default function StockWorkflow({
         text: `Stok işlemi sırasında hata oluştu: ${err?.message || 'Bilinmeyen hata'}`,
       });
     } finally {
+      commitLockRef.current = false;
       setSubmitting(false);
     }
   }
 
-  // Son hareketlerden seçilen bir hareketi geri al / iptal et
   async function handleConfirmRevertTransaction() {
-    if (!cancelTxModal || cancellingTxId) return;
+    if (!cancelTxModal || revertLockRef.current || cancellingTxId) return;
     const { tx, product, srcLoc, tgtLoc, txType, qty } = cancelTxModal;
+
+    revertLockRef.current = true;
     setCancellingTxId(tx.id);
     setFeedback(null);
 
     try {
+      const revertIdempotencyKey = `REVERT:${tx.id}`;
+
+      const { data: existingRevert } = await supabase
+        .from('stock_transactions')
+        .select('id')
+        .eq('idempotency_key', revertIdempotencyKey)
+        .maybeSingle();
+
+      if (existingRevert) {
+        setCancelTxModal(null);
+        if (onReloadData) await onReloadData(session?.user?.id);
+        return;
+      }
+
       const fetchCurrentQty = async (locId) => {
         const { data } = await supabase
           .from('stocks')
@@ -814,6 +916,23 @@ export default function StockWorkflow({
         logNewQty = cur.qty + qty;
         logTgtId = srcLoc.id;
         await upsertShelfQty(srcLoc.id, logNewQty, cur.rowId);
+
+        if (product && logNewQty > logPrevQty) {
+          const whName =
+            WAREHOUSES.find((w) => w.code === srcLoc.warehouse_code)?.name ||
+            srcLoc.warehouse_code;
+          await notifyWatchersOnStockReplenished({
+            productId: product.id,
+            productSku: product.sku,
+            productName: product.name,
+            unit: product.unit,
+            warehouseCode: srcLoc.warehouse_code,
+            warehouseName: whName,
+            newStockQty: logNewQty,
+            updatedById: currentUserId,
+            updatedByName: currentUserName,
+          });
+        }
       } else if (txType === 'TRANSFER') {
         if (!srcLoc || !tgtLoc) {
           throw new Error('Transfer kaynak veya hedef raf bilgisi eksik.');
@@ -832,6 +951,23 @@ export default function StockWorkflow({
 
         await upsertShelfQty(tgtLoc.id, curTgt.qty - qty, curTgt.rowId);
         await upsertShelfQty(srcLoc.id, curSrc.qty + qty, curSrc.rowId);
+
+        if (product && qty > 0) {
+          const whName =
+            WAREHOUSES.find((w) => w.code === srcLoc.warehouse_code)?.name ||
+            srcLoc.warehouse_code;
+          await notifyWatchersOnStockReplenished({
+            productId: product.id,
+            productSku: product.sku,
+            productName: product.name,
+            unit: product.unit,
+            warehouseCode: srcLoc.warehouse_code,
+            warehouseName: whName,
+            newStockQty: curSrc.qty + qty,
+            updatedById: currentUserId,
+            updatedByName: currentUserName,
+          });
+        }
       } else if (txType === 'SAYIM') {
         const targetShelf = srcLoc || tgtLoc;
         if (!targetShelf) throw new Error('Sayım yapılan raf bilgisi bulunamadı.');
@@ -864,7 +1000,6 @@ export default function StockWorkflow({
         throw new Error('Bu hareket türü iptal edilemez.');
       }
 
-      // Orijinal hareket kaydının notunu işaretle (RLS izin veriyorsa)
       const oldNote = String(tx.note || '').trim();
       const updatedOldNote = oldNote
         ? `${oldNote} • [İPTAL EDİLDİ]`
@@ -874,21 +1009,24 @@ export default function StockWorkflow({
         .update({ note: updatedOldNote })
         .eq('id', tx.id);
 
-      // Geri alma logunu kaydet
       const cancelNote = `[İPTAL REF #${tx.id}] ${
         TX_TYPE_LABELS[txType]?.label || txType
       } hareketi iptal edildi.`;
-      const reversalRow = buildTransactionRow({
-        txType: 'IPTAL',
-        productId: tx.product_id,
+
+      await supabase.from('stock_transactions').insert({
+        idempotency_key: revertIdempotencyKey,
+        tx_type: 'IPTAL',
+        product_id: tx.product_id,
         quantity: qty,
-        srcLocId: logSrcId,
-        tgtLocId: logTgtId,
-        prevQty: logPrevQty,
-        newQty: logNewQty,
-        txNote: cancelNote,
+        source_location_id: logSrcId,
+        target_location_id: logTgtId,
+        previous_qty: logPrevQty,
+        new_qty: logNewQty,
+        note: cancelNote,
+        performed_by: currentUserId,
+        performer_email: currentUserEmail,
+        performer_role: profile?.role || null,
       });
-      await supabase.from('stock_transactions').insert(reversalRow);
 
       setCancelTxModal(null);
 
@@ -910,12 +1048,14 @@ export default function StockWorkflow({
         text: err?.message || 'Hareket iptal edilirken hata oluştu.',
       });
     } finally {
+      revertLockRef.current = false;
       setCancellingTxId(null);
     }
   }
 
   function openSummaryConfirmationForItems(itemsList) {
     setConfirmSummaryModal({
+      batchIdempotencyKey: generateBatchKey(),
       operation: activeOperation,
       warehouseCode: activeWarehouseCode,
       warehouseName: activeWarehouseObj?.name || activeWarehouseCode,
@@ -926,7 +1066,12 @@ export default function StockWorkflow({
 
   async function handleExecuteOperation(e) {
     e.preventDefault();
-    if (submitting || activeOperation === 'SORGULA' || activeOperation === 'SON_HAREKETLER') {
+    if (
+      commitLockRef.current ||
+      submitting ||
+      activeOperation === 'SORGULA' ||
+      activeOperation === 'SON_HAREKETLER'
+    ) {
       return;
     }
     setFeedback(null);
@@ -1011,6 +1156,33 @@ export default function StockWorkflow({
     }
 
     if (insufficientItems.length > 0) {
+      if (currentUserId) {
+        try {
+          const attemptedAt = new Date().toISOString();
+          await Promise.all(
+            insufficientItems.map((entry) =>
+              notifyInsufficientStock({
+                actorUserId: currentUserId,
+                actorName: currentUserName,
+                actorRole: isSupervisor ? 'Depo Sorumlusu' : 'Depo Personeli',
+                warehouseCode: activeWarehouseCode,
+                warehouseName: activeWarehouseObj?.name || activeWarehouseCode,
+                shelfCode: entry.shelfCode,
+                productId: entry.product.id,
+                productSku: entry.product.sku,
+                productName: entry.product.name,
+                unit: entry.product.unit,
+                requestedQty: entry.requestedQty,
+                availableQty: entry.availableQty,
+                occurredAt: attemptedAt,
+              })
+            )
+          );
+        } catch (_notifyErr) {
+          // Bildirim gönderiminde hata olsa bile uyarı modalını açmaya devam et
+        }
+      }
+
       setInsufficientStockModal({
         insufficientItems,
         validItems,
@@ -1018,7 +1190,6 @@ export default function StockWorkflow({
       return;
     }
 
-    // Tüm kontroller geçtiyse doğrudan veritabanına yazmak yerine İşlem Özeti ve Onay Penceresini aç
     openSummaryConfirmationForItems(validItems);
   }
 
@@ -1056,7 +1227,6 @@ export default function StockWorkflow({
     }
   }
 
-  // Onay modalında 1. buton: Vazgeç
   function handleCancelSummaryOperation() {
     setConfirmSummaryModal(null);
     setSelectedItems([]);
@@ -1068,6 +1238,14 @@ export default function StockWorkflow({
       message: 'Stok işlemi iptal edildi. Veritabanında herhangi bir stok değişikliği yapılmadı.',
     });
   }
+
+  const hasCrossWarehouseItemInModal = useMemo(() => {
+    if (!confirmSummaryModal || confirmSummaryModal.operation !== 'TRANSFER') return false;
+    return confirmSummaryModal.items.some((it) => {
+      const tgtLoc = locationMap.get(Number(it.targetLocationId));
+      return tgtLoc && tgtLoc.warehouse_code !== confirmSummaryModal.warehouseCode;
+    });
+  }, [confirmSummaryModal, locationMap]);
 
   return (
     <div className="space-y-5">
@@ -1106,6 +1284,12 @@ export default function StockWorkflow({
             </div>
 
             <div className="p-5 space-y-4">
+              {isPersonnel && hasCrossWarehouseItemInModal && (
+                <div className="p-3 rounded-xl bg-indigo-50 border border-indigo-300 text-xs font-semibold text-indigo-950">
+                  Bilgi: Farklı bir depoya yapılan transfer işlemleri hedef deponun personeli onayladıktan sonra stoklara yansıtılır.
+                </div>
+              )}
+
               <div className="p-3.5 rounded-xl bg-slate-50 border border-slate-200 grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-xs">
                 <div>
                   <span className="text-slate-500 block">İşlem Türü</span>
@@ -1222,7 +1406,7 @@ export default function StockWorkflow({
                 <button
                   type="button"
                   disabled={submitting}
-                  onClick={() => commitItemsToDatabase(confirmSummaryModal.items)}
+                  onClick={() => commitItemsToDatabase(confirmSummaryModal)}
                   className="py-2.5 px-3 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:bg-emerald-400 text-white text-xs sm:text-sm font-bold shadow-sm transition"
                 >
                   {submitting ? 'Kaydediliyor...' : 'Onay'}
@@ -1233,13 +1417,15 @@ export default function StockWorkflow({
         </div>
       )}
 
-      {/* İŞLEM SONUCU BİLGİ PENCERESİ ("İŞLEMİNİZ ONAYLANDI" / "İŞLEMİNİZ İPTAL EDİLDİ") */}
+      {/* İŞLEM SONUCU BİLGİ PENCERESİ */}
       {operationResultModal && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/80 px-4">
           <div
             className={`w-full max-w-md bg-white rounded-2xl shadow-2xl border-2 overflow-hidden ${
               operationResultModal.status === 'APPROVED'
                 ? 'border-emerald-400'
+                : operationResultModal.status === 'PENDING_APPROVAL'
+                ? 'border-indigo-400'
                 : 'border-red-300'
             }`}
           >
@@ -1247,6 +1433,8 @@ export default function StockWorkflow({
               className={`px-5 py-4 text-white flex items-center justify-between ${
                 operationResultModal.status === 'APPROVED'
                   ? 'bg-emerald-600'
+                  : operationResultModal.status === 'PENDING_APPROVAL'
+                  ? 'bg-indigo-600'
                   : 'bg-red-600'
               }`}
             >
@@ -1261,6 +1449,12 @@ export default function StockWorkflow({
             </div>
 
             <div className="p-5 space-y-4">
+              {operationResultModal.status === 'PENDING_APPROVAL' && (
+                <div className="p-3 rounded-xl bg-indigo-50 border border-indigo-200 text-xs font-bold text-indigo-900">
+                  Hedef Depo Personeli Onayı Bekliyor • Onaylandığında veya iptal edildiğinde size haber verilecektir.
+                </div>
+              )}
+
               <p className="text-xs sm:text-sm font-medium text-slate-700 leading-relaxed">
                 {operationResultModal.message}
               </p>
@@ -1272,6 +1466,8 @@ export default function StockWorkflow({
                   className={`px-6 py-2.5 rounded-xl text-white text-xs sm:text-sm font-bold shadow-sm ${
                     operationResultModal.status === 'APPROVED'
                       ? 'bg-emerald-600 hover:bg-emerald-700'
+                      : operationResultModal.status === 'PENDING_APPROVAL'
+                      ? 'bg-indigo-600 hover:bg-indigo-700'
                       : 'bg-slate-900 hover:bg-slate-800'
                   }`}
                 >
@@ -1928,659 +2124,661 @@ export default function StockWorkflow({
         </div>
       )}
 
-      {activeOperation === 'SON_HAREKETLER' ? (
-        <div className="bg-white rounded-xl p-5 shadow-sm border border-slate-200 space-y-4">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div>
-              <h3 className="text-base font-bold text-slate-900">
-                Son Stok Hareketleri ve İptal İşlemleri
-              </h3>
-              <p className="text-xs text-slate-500">
-                Yanlış depo, raf veya ürün seçimiyle yapılan hareketleri geri alarak raf stoklarını düzeltebilirsiniz.
-              </p>
-            </div>
-            <span className="px-3 py-1 text-xs font-bold bg-purple-100 text-purple-800 rounded-full">
-              {visibleRecentTransactions.length} Hareket
-            </span>
-          </div>
-
-          <div className="grid grid-cols-1 sm:grid-cols-4 gap-3">
-            <input
-              type="text"
-              value={txSearch}
-              onChange={(e) => setTxSearch(e.target.value)}
-              placeholder="Ürün kodu, adı, raf veya not ara..."
-              className="sm:col-span-2 rounded-lg border border-slate-300 px-3.5 py-2 text-sm focus:border-blue-600 focus:outline-none"
-            />
-
-            <select
-              value={txTypeFilter}
-              onChange={(e) => setTxTypeFilter(e.target.value)}
-              className="rounded-lg border border-slate-300 px-3 py-2 text-sm bg-white focus:border-blue-600 focus:outline-none"
-            >
-              <option value="ALL">Tüm Hareket Türleri</option>
-              <option value="GIRIS">Stok Girişi</option>
-              <option value="CIKIS">Stok Çıkışı</option>
-              <option value="TRANSFER">Transfer</option>
-              <option value="SAYIM">Sayım - Düzeltme</option>
-              <option value="IPTAL">İptal Kayıtları</option>
-            </select>
-
-            {isSupervisor && (
-              <button
-                type="button"
-                onClick={() => setTxAllWarehouses((prev) => !prev)}
-                className={`px-3 py-2 rounded-lg text-xs font-bold border transition ${
-                  txAllWarehouses
-                    ? 'bg-slate-900 text-white border-slate-900'
-                    : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-50'
-                }`}
-              >
-                {txAllWarehouses ? 'Tüm Depolar: Açık' : `Sadece ${activeWarehouseCode}`}
-              </button>
-            )}
-          </div>
-
-          {dataLoading ? (
-            <div className="py-8 text-center text-xs text-slate-500">Hareketler yükleniyor...</div>
-          ) : visibleRecentTransactions.length === 0 ? (
-            <div className="py-8 text-center text-xs text-slate-500 border border-slate-200 rounded-xl">
-              Filtreye uygun stok hareketi bulunamadı.
-            </div>
-          ) : (
-            <div className="space-y-2.5">
-              {visibleRecentTransactions.map((row) => {
-                const typeMeta = TX_TYPE_LABELS[row.txType] || {
-                  label: row.txType || 'İşlem',
-                  badge: 'bg-slate-100 text-slate-700',
-                };
-                const cleanNote = String(row.note || '')
-                  .replace(/\s*•?\s*\[İPTAL EDİLDİ\]/g, '')
-                  .trim();
-
-                return (
-                  <div
-                    key={row.id}
-                    className={`p-3.5 rounded-xl border flex flex-wrap items-center justify-between gap-3 ${
-                      row.isCancelled
-                        ? 'bg-slate-50 border-slate-200 opacity-75'
-                        : 'bg-white border-slate-200 hover:border-slate-300'
-                    }`}
-                  >
-                    <div className="space-y-1">
-                      <div className="flex flex-wrap items-center gap-2">
-                        <span
-                          className={`px-2.5 py-0.5 text-[11px] font-bold rounded-full ${typeMeta.badge}`}
-                        >
-                          {typeMeta.label}
-                        </span>
-                        <span className="px-2 py-0.5 text-xs font-mono font-bold bg-slate-900 text-white rounded">
-                          {row.product?.sku}
-                        </span>
-                        <span className="font-bold text-sm text-slate-900">
-                          {row.product?.name}
-                        </span>
-                        <span className="px-2 py-0.5 text-xs font-bold bg-slate-100 text-slate-800 rounded">
-                          {row.quantity} {row.product?.unit}
-                        </span>
-                        {row.isCancelled && (
-                          <span className="px-2 py-0.5 text-[11px] font-bold bg-red-100 text-red-800 rounded-full">
-                            İptal Edildi
-                          </span>
-                        )}
-                      </div>
-
-                      <div className="text-xs text-slate-600 flex flex-wrap items-center gap-x-3 gap-y-0.5">
-                        {row.srcLoc && (
-                          <span>
-                            {row.txType === 'TRANSFER' ? 'Kaynak: ' : 'Depo / Raf: '}
-                            <strong>
-                              {row.srcLoc.warehouse_code} • Raf {row.srcLoc.shelf_code}
-                            </strong>
-                          </span>
-                        )}
-                        {row.tgtLoc && row.txType !== 'SAYIM' && (
-                          <span>
-                            {row.txType === 'TRANSFER' ? 'Hedef: ' : 'Depo / Raf: '}
-                            <strong>
-                              {row.tgtLoc.warehouse_code} • Raf {row.tgtLoc.shelf_code}
-                            </strong>
-                          </span>
-                        )}
-                        {row.created_at && (
-                          <span className="text-slate-400">
-                            {new Date(row.created_at).toLocaleString('tr-TR')}
-                          </span>
-                        )}
-                      </div>
-
-                      {cleanNote && (
-                        <div className="text-[11px] text-slate-500">Not: {cleanNote}</div>
-                      )}
-                    </div>
-
-                    {!row.isReversalRecord && (
-                      <div>
-                        {row.isCancelled ? (
-                          <span className="px-3 py-1.5 rounded-lg bg-slate-200 text-slate-600 text-xs font-bold">
-                            Geri Alındı
-                          </span>
-                        ) : (
-                          <button
-                            type="button"
-                            onClick={() =>
-                              setCancelTxModal({
-                                tx: row,
-                                product: row.product,
-                                srcLoc: row.srcLoc,
-                                tgtLoc: row.tgtLoc,
-                                txType: row.txType,
-                                qty: Number(row.quantity || 0),
-                              })
-                            }
-                            className="px-3.5 py-2 rounded-lg bg-red-600 hover:bg-red-700 text-white text-xs font-bold shadow-sm transition"
-                          >
-                            Hareketi İptal Et
-                          </button>
-                        )}
-                      </div>
-                    )}
-                  </div>
-                );
-              })}
-            </div>
-          )}
-        </div>
-      ) : activeOperation === 'SORGULA' ? (
-        <div className="bg-white rounded-xl p-5 shadow-sm border border-slate-200 space-y-4">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div>
-              <h3 className="text-base font-bold text-slate-900">
-                Stok Sorgulama {activeWarehouseObj ? `• ${activeWarehouseObj.name}` : ''}
-              </h3>
-              <p className="text-xs text-slate-500">
-                Raf bazlı mevcut ürün miktarlarını inceleyin veya barkod okutarak hızlı arama yapın.
-              </p>
-            </div>
-            <span className="px-3 py-1 text-xs font-bold bg-slate-100 text-slate-700 rounded-full">
-              {queryStockRows.length} Kayıt
-            </span>
-          </div>
-
-          <div className="grid grid-cols-1 sm:grid-cols-4 gap-3">
-            <div className="sm:col-span-2 flex gap-2">
-              <input
-                type="text"
-                value={querySearch}
-                onChange={(e) => setQuerySearch(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter') {
-                    e.preventDefault();
-                    const exact = findProductByCode(querySearch);
-                    if (exact) {
-                      setQuerySearch(exact.sku);
-                    }
-                  }
-                }}
-                placeholder="Ürün kodu, barkod, adı, marka veya raf ara..."
-                className="flex-1 rounded-lg border border-slate-300 px-3.5 py-2 text-sm focus:border-blue-600 focus:outline-none"
-              />
-              <button
-                type="button"
-                onClick={() => setScannerTarget('QUERY')}
-                className="px-3.5 py-2 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold whitespace-nowrap shadow-sm transition"
-              >
-                Barkod Okut
-              </button>
-            </div>
-
-            <select
-              value={queryShelfFilter}
-              onChange={(e) => setQueryShelfFilter(e.target.value)}
-              className="rounded-lg border border-slate-300 px-3 py-2 text-sm bg-white focus:border-blue-600 focus:outline-none"
-            >
-              <option value="ALL">Tüm Raflar</option>
-              {activeWarehouseLocations.map((loc) => (
-                <option key={loc.id} value={loc.id}>
-                  Raf: {loc.shelf_code}
-                </option>
-              ))}
-            </select>
-
-            <button
-              type="button"
-              onClick={() => setQueryOnlyCritical((prev) => !prev)}
-              className={`px-3 py-2 rounded-lg text-xs font-semibold border transition ${
-                queryOnlyCritical
-                  ? 'bg-red-600 text-white border-red-700'
-                  : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-50'
-              }`}
-            >
-              {queryOnlyCritical ? 'Kritik Stok: Açık' : 'Sadece Kritik Stoklar'}
-            </button>
-          </div>
-
-          {dataLoading ? (
-            <div className="py-8 text-center text-xs text-slate-500">Stok verileri yükleniyor...</div>
-          ) : (
-            <div className="overflow-x-auto border border-slate-200 rounded-xl">
-              <table className="w-full text-left border-collapse text-xs sm:text-sm">
-                <thead>
-                  <tr className="bg-slate-50 border-b border-slate-200 text-xs uppercase text-slate-500">
-                    <th className="py-2.5 px-3">Raf</th>
-                    <th className="py-2.5 px-3">Ürün Kodu</th>
-                    <th className="py-2.5 px-3">Ürün Adı</th>
-                    <th className="py-2.5 px-3">Kategori</th>
-                    <th className="py-2.5 px-3 text-right">Raf Stoğu</th>
-                    <th className="py-2.5 px-3 text-right">Kritik Eşik</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-100">
-                  {queryStockRows.length === 0 ? (
-                    <tr>
-                      <td colSpan={6} className="p-4">
-                        {similarQueryProducts.length > 0 ? (
-                          <SimilarProductsBox
-                            query={querySearch}
-                            similarItems={similarQueryProducts}
-                            onSelect={(prod) => setQuerySearch(prod.sku)}
-                            actionLabel="Bu Ürünü Göster"
-                            renderMeta={(prod) => (
-                              <>
-                                {prod.brand} • Depo Toplam Stoğu:{' '}
-                                <strong>
-                                  {warehouseTotalStockMap.get(prod.id) ?? 0} {prod.unit}
-                                </strong>
-                              </>
-                            )}
-                          />
-                        ) : (
-                          <div className="py-4 text-center text-xs text-slate-500">
-                            Filtreye uygun stok kaydı bulunamadı.
-                          </div>
-                        )}
-                      </td>
-                    </tr>
-                  ) : (
-                    queryStockRows.map((row) => {
-                      const totalInWh = warehouseTotalStockMap.get(row.product_id) ?? 0;
-                      const isCrit = totalInWh <= row.product.min_stock_level;
-                      return (
-                        <tr
-                          key={`${row.location_id}-${row.product_id}`}
-                          className={isCrit ? 'bg-red-50/50' : 'hover:bg-slate-50'}
-                        >
-                          <td className="py-2.5 px-3 font-mono font-bold text-slate-800">
-                            {row.location?.shelf_code}
-                          </td>
-                          <td className="py-2.5 px-3 font-mono font-bold text-slate-900">
-                            {row.product?.sku}
-                          </td>
-                          <td className="py-2.5 px-3 font-medium text-slate-900">
-                            {row.product?.name}
-                          </td>
-                          <td className="py-2.5 px-3 text-slate-600">{row.product?.category}</td>
-                          <td className="py-2.5 px-3 text-right font-bold text-slate-900">
-                            {row.quantity} {row.product?.unit}
-                          </td>
-                          <td className="py-2.5 px-3 text-right text-slate-500">
-                            {row.product?.min_stock_level} {row.product?.unit}
-                          </td>
-                        </tr>
-                      );
-                    })
-                  )}
-                </tbody>
-              </table>
-            </div>
-          )}
-        </div>
-      ) : (
-        <form onSubmit={handleExecuteOperation} className="space-y-5">
-          {/* 3. ÜRÜN SEÇİMİ VE HER ÜRÜN İÇİN AYRI RAF BİLGİLERİ */}
+      <div key={activeOperation} className="page-enter">
+        {activeOperation === 'SON_HAREKETLER' ? (
           <div className="bg-white rounded-xl p-5 shadow-sm border border-slate-200 space-y-4">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div>
                 <h3 className="text-base font-bold text-slate-900">
-                  {OPERATIONS.find((o) => o.id === activeOperation)?.label} • Ürün Seçimi
+                  Son Stok Hareketleri ve İptal İşlemleri
                 </h3>
                 <p className="text-xs text-slate-500">
-                  İşlem yapılacak ürünleri seçin veya barkod okutun; ardından her ürün için kendi normal rafı ve ilgili K bloğu rafı arasından seçim yapın.
+                  Yanlış depo, raf veya ürün seçimiyle yapılan hareketleri geri alarak raf stoklarını düzeltebilirsiniz.
                 </p>
               </div>
-              {selectedItems.length > 0 && (
-                <span className="px-3 py-1 text-xs font-bold bg-blue-100 text-blue-800 rounded-full">
-                  {selectedItems.length} Ürün Seçildi
-                </span>
+              <span className="px-3 py-1 text-xs font-bold bg-purple-100 text-purple-800 rounded-full">
+                {visibleRecentTransactions.length} Hareket
+              </span>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-4 gap-3">
+              <input
+                type="text"
+                value={txSearch}
+                onChange={(e) => setTxSearch(e.target.value)}
+                placeholder="Ürün kodu, adı, raf veya not ara..."
+                className="sm:col-span-2 rounded-lg border border-slate-300 px-3.5 py-2 text-sm focus:border-blue-600 focus:outline-none"
+              />
+
+              <select
+                value={txTypeFilter}
+                onChange={(e) => setTxTypeFilter(e.target.value)}
+                className="rounded-lg border border-slate-300 px-3 py-2 text-sm bg-white focus:border-blue-600 focus:outline-none"
+              >
+                <option value="ALL">Tüm Hareket Türleri</option>
+                <option value="GIRIS">Stok Girişi</option>
+                <option value="CIKIS">Stok Çıkışı</option>
+                <option value="TRANSFER">Transfer</option>
+                <option value="SAYIM">Sayım - Düzeltme</option>
+                <option value="IPTAL">İptal Kayıtları</option>
+              </select>
+
+              {isSupervisor && (
+                <button
+                  type="button"
+                  onClick={() => setTxAllWarehouses((prev) => !prev)}
+                  className={`px-3 py-2 rounded-lg text-xs font-bold border transition ${
+                    txAllWarehouses
+                      ? 'bg-slate-900 text-white border-slate-900'
+                      : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-50'
+                  }`}
+                >
+                  {txAllWarehouses ? 'Tüm Depolar: Açık' : `Sadece ${activeWarehouseCode}`}
+                </button>
               )}
             </div>
 
-            {selectedItems.length > 0 && (
-              <div className="p-4 rounded-xl bg-blue-50/60 border border-blue-200 space-y-3">
-                <div className="text-xs font-bold uppercase text-blue-900">
-                  Seçilen Ürünler ve Raf Bilgileri ({selectedItems.length} Kalem)
-                </div>
-
-                {selectedItems.map((item) => {
-                  const prod = productMap.get(item.productId);
-                  if (!prod) return null;
-
-                  const twoSourceShelves = getTwoShelfOptionsInWarehouse(
-                    prod,
-                    activeWarehouseCode
-                  );
-                  const twoTargetShelves =
-                    activeOperation === 'TRANSFER'
-                      ? getTwoShelfOptionsInWarehouse(
-                          prod,
-                          item.targetWarehouse || activeWarehouseCode
-                        )
-                      : [];
-
-                  const normalShelf = Array.from(
-                    getProductNormalShelfCodes(prod, stocks, locations)
-                  ).join(', ');
-                  const selectedSrcShelfQty = getShelfStock(
-                    prod.id,
-                    item.sourceLocationId
-                  );
+            {dataLoading ? (
+              <div className="py-8 text-center text-xs text-slate-500">Hareketler yükleniyor...</div>
+            ) : visibleRecentTransactions.length === 0 ? (
+              <div className="py-8 text-center text-xs text-slate-500 border border-slate-200 rounded-xl">
+                Filtreye uygun stok hareketi bulunamadı.
+              </div>
+            ) : (
+              <div className="space-y-2.5">
+                {visibleRecentTransactions.map((row) => {
+                  const typeMeta = TX_TYPE_LABELS[row.txType] || {
+                    label: row.txType || 'İşlem',
+                    badge: 'bg-slate-100 text-slate-700',
+                  };
+                  const cleanNote = String(row.note || '')
+                    .replace(/\s*•?\s*\[İPTAL EDİLDİ\]/g, '')
+                    .trim();
 
                   return (
                     <div
-                      key={prod.id}
-                      className="p-4 rounded-xl bg-white border border-slate-200 space-y-3 shadow-sm"
+                      key={row.id}
+                      className={`p-3.5 rounded-xl border flex flex-wrap items-center justify-between gap-3 ${
+                        row.isCancelled
+                          ? 'bg-slate-50 border-slate-200 opacity-75'
+                          : 'bg-white border-slate-200 hover:border-slate-300'
+                      }`}
                     >
-                      <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="space-y-1">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span
+                            className={`px-2.5 py-0.5 text-[11px] font-bold rounded-full ${typeMeta.badge}`}
+                          >
+                            {typeMeta.label}
+                          </span>
+                          <span className="px-2 py-0.5 text-xs font-mono font-bold bg-slate-900 text-white rounded">
+                            {row.product?.sku}
+                          </span>
+                          <span className="font-bold text-sm text-slate-900">
+                            {row.product?.name}
+                          </span>
+                          <span className="px-2 py-0.5 text-xs font-bold bg-slate-100 text-slate-800 rounded">
+                            {row.quantity} {row.product?.unit}
+                          </span>
+                          {row.isCancelled && (
+                            <span className="px-2 py-0.5 text-[11px] font-bold bg-red-100 text-red-800 rounded-full">
+                              İptal Edildi
+                            </span>
+                          )}
+                        </div>
+
+                        <div className="text-xs text-slate-600 flex flex-wrap items-center gap-x-3 gap-y-0.5">
+                          {row.srcLoc && (
+                            <span>
+                              {row.txType === 'TRANSFER' ? 'Kaynak: ' : 'Depo / Raf: '}
+                              <strong>
+                                {row.srcLoc.warehouse_code} • Raf {row.srcLoc.shelf_code}
+                              </strong>
+                            </span>
+                          )}
+                          {row.tgtLoc && row.txType !== 'SAYIM' && (
+                            <span>
+                              {row.txType === 'TRANSFER' ? 'Hedef: ' : 'Depo / Raf: '}
+                              <strong>
+                                {row.tgtLoc.warehouse_code} • Raf {row.tgtLoc.shelf_code}
+                              </strong>
+                            </span>
+                          )}
+                          {row.created_at && (
+                            <span className="text-slate-400">
+                              {new Date(row.created_at).toLocaleString('tr-TR')}
+                            </span>
+                          )}
+                        </div>
+
+                        {cleanNote && (
+                          <div className="text-[11px] text-slate-500">Not: {cleanNote}</div>
+                        )}
+                      </div>
+
+                      {!row.isReversalRecord && (
+                        <div>
+                          {row.isCancelled ? (
+                            <span className="px-3 py-1.5 rounded-lg bg-slate-200 text-slate-600 text-xs font-bold">
+                              Geri Alındı
+                            </span>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setCancelTxModal({
+                                  tx: row,
+                                  product: row.product,
+                                  srcLoc: row.srcLoc,
+                                  tgtLoc: row.tgtLoc,
+                                  txType: row.txType,
+                                  qty: Number(row.quantity || 0),
+                                })
+                              }
+                              className="px-3.5 py-2 rounded-lg bg-red-600 hover:bg-red-700 text-white text-xs font-bold shadow-sm transition"
+                            >
+                              Hareketi İptal Et
+                            </button>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        ) : activeOperation === 'SORGULA' ? (
+          <div className="bg-white rounded-xl p-5 shadow-sm border border-slate-200 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h3 className="text-base font-bold text-slate-900">
+                  Stok Sorgulama {activeWarehouseObj ? `• ${activeWarehouseObj.name}` : ''}
+                </h3>
+                <p className="text-xs text-slate-500">
+                  Raf bazlı mevcut ürün miktarlarını inceleyin veya barkod okutarak hızlı arama yapın.
+                </p>
+              </div>
+              <span className="px-3 py-1 text-xs font-bold bg-slate-100 text-slate-700 rounded-full">
+                {queryStockRows.length} Kayıt
+              </span>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-4 gap-3">
+              <div className="sm:col-span-2 flex gap-2">
+                <input
+                  type="text"
+                  value={querySearch}
+                  onChange={(e) => setQuerySearch(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      e.preventDefault();
+                      const exact = findProductByCode(querySearch);
+                      if (exact) {
+                        setQuerySearch(exact.sku);
+                      }
+                    }
+                  }}
+                  placeholder="Ürün kodu, barkod, adı, marka veya raf ara..."
+                  className="flex-1 rounded-lg border border-slate-300 px-3.5 py-2 text-sm focus:border-blue-600 focus:outline-none"
+                />
+                <button
+                  type="button"
+                  onClick={() => setScannerTarget('QUERY')}
+                  className="px-3.5 py-2 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold whitespace-nowrap shadow-sm transition"
+                >
+                  Barkod Okut
+                </button>
+              </div>
+
+              <select
+                value={queryShelfFilter}
+                onChange={(e) => setQueryShelfFilter(e.target.value)}
+                className="rounded-lg border border-slate-300 px-3 py-2 text-sm bg-white focus:border-blue-600 focus:outline-none"
+              >
+                <option value="ALL">Tüm Raflar</option>
+                {activeWarehouseLocations.map((loc) => (
+                  <option key={loc.id} value={loc.id}>
+                    Raf: {loc.shelf_code}
+                  </option>
+                ))}
+              </select>
+
+              <button
+                type="button"
+                onClick={() => setQueryOnlyCritical((prev) => !prev)}
+                className={`px-3 py-2 rounded-lg text-xs font-semibold border transition ${
+                  queryOnlyCritical
+                    ? 'bg-red-600 text-white border-red-700'
+                    : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-50'
+                }`}
+              >
+                {queryOnlyCritical ? 'Kritik Stok: Açık' : 'Sadece Kritik Stoklar'}
+              </button>
+            </div>
+
+            {dataLoading ? (
+              <div className="py-8 text-center text-xs text-slate-500">Stok verileri yükleniyor...</div>
+            ) : (
+              <div className="overflow-x-auto border border-slate-200 rounded-xl">
+                <table className="w-full text-left border-collapse text-xs sm:text-sm">
+                  <thead>
+                    <tr className="bg-slate-50 border-b border-slate-200 text-xs uppercase text-slate-500">
+                      <th className="py-2.5 px-3">Raf</th>
+                      <th className="py-2.5 px-3">Ürün Kodu</th>
+                      <th className="py-2.5 px-3">Ürün Adı</th>
+                      <th className="py-2.5 px-3">Kategori</th>
+                      <th className="py-2.5 px-3 text-right">Raf Stoğu</th>
+                      <th className="py-2.5 px-3 text-right">Kritik Eşik</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {queryStockRows.length === 0 ? (
+                      <tr>
+                        <td colSpan={6} className="p-4">
+                          {similarQueryProducts.length > 0 ? (
+                            <SimilarProductsBox
+                              query={querySearch}
+                              similarItems={similarQueryProducts}
+                              onSelect={(prod) => setQuerySearch(prod.sku)}
+                              actionLabel="Bu Ürünü Göster"
+                              renderMeta={(prod) => (
+                                <>
+                                  {prod.brand} • Depo Toplam Stoğu:{' '}
+                                  <strong>
+                                    {warehouseTotalStockMap.get(prod.id) ?? 0} {prod.unit}
+                                  </strong>
+                                </>
+                              )}
+                            />
+                          ) : (
+                            <div className="py-4 text-center text-xs text-slate-500">
+                              Filtreye uygun stok kaydı bulunamadı.
+                            </div>
+                          )}
+                        </td>
+                      </tr>
+                    ) : (
+                      queryStockRows.map((row) => {
+                        const totalInWh = warehouseTotalStockMap.get(row.product_id) ?? 0;
+                        const isCrit = totalInWh <= row.product.min_stock_level;
+                        return (
+                          <tr
+                            key={`${row.location_id}-${row.product_id}`}
+                            className={isCrit ? 'bg-red-50/50' : 'hover:bg-slate-50'}
+                          >
+                            <td className="py-2.5 px-3 font-mono font-bold text-slate-800">
+                              {row.location?.shelf_code}
+                            </td>
+                            <td className="py-2.5 px-3 font-mono font-bold text-slate-900">
+                              {row.product?.sku}
+                            </td>
+                            <td className="py-2.5 px-3 font-medium text-slate-900">
+                              {row.product?.name}
+                            </td>
+                            <td className="py-2.5 px-3 text-slate-600">{row.product?.category}</td>
+                            <td className="py-2.5 px-3 text-right font-bold text-slate-900">
+                              {row.quantity} {row.product?.unit}
+                            </td>
+                            <td className="py-2.5 px-3 text-right text-slate-500">
+                              {row.product?.min_stock_level} {row.product?.unit}
+                            </td>
+                          </tr>
+                        );
+                      })
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+        ) : (
+          <form onSubmit={handleExecuteOperation} className="space-y-5">
+            {/* 3. ÜRÜN SEÇİMİ VE HER ÜRÜN İÇİN AYRI RAF BİLGİLERİ */}
+            <div className="bg-white rounded-xl p-5 shadow-sm border border-slate-200 space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h3 className="text-base font-bold text-slate-900">
+                    {OPERATIONS.find((o) => o.id === activeOperation)?.label} • Ürün Seçimi
+                  </h3>
+                  <p className="text-xs text-slate-500">
+                    İşlem yapılacak ürünleri seçin veya barkod okutun; ardından her ürün için kendi normal rafı ve ilgili K bloğu rafı arasından seçim yapın.
+                  </p>
+                </div>
+                {selectedItems.length > 0 && (
+                  <span className="px-3 py-1 text-xs font-bold bg-blue-100 text-blue-800 rounded-full">
+                    {selectedItems.length} Ürün Seçildi
+                  </span>
+                )}
+              </div>
+
+              {selectedItems.length > 0 && (
+                <div className="p-4 rounded-xl bg-blue-50/60 border border-blue-200 space-y-3">
+                  <div className="text-xs font-bold uppercase text-blue-900">
+                    Seçilen Ürünler ve Raf Bilgileri ({selectedItems.length} Kalem)
+                  </div>
+
+                  {selectedItems.map((item) => {
+                    const prod = productMap.get(item.productId);
+                    if (!prod) return null;
+
+                    const twoSourceShelves = getTwoShelfOptionsInWarehouse(
+                      prod,
+                      activeWarehouseCode
+                    );
+                    const twoTargetShelves =
+                      activeOperation === 'TRANSFER'
+                        ? getTwoShelfOptionsInWarehouse(
+                            prod,
+                            item.targetWarehouse || activeWarehouseCode
+                          )
+                        : [];
+
+                    const normalShelf = Array.from(
+                      getProductNormalShelfCodes(prod, stocks, locations)
+                    ).join(', ');
+                    const selectedSrcShelfQty = getShelfStock(
+                      prod.id,
+                      item.sourceLocationId
+                    );
+
+                    return (
+                      <div
+                        key={prod.id}
+                        className="p-4 rounded-xl bg-white border border-slate-200 space-y-3 shadow-sm"
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div>
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span className="px-2 py-0.5 text-xs font-mono font-bold bg-slate-900 text-white rounded">
+                                {prod.sku}
+                              </span>
+                              <span className="font-bold text-sm text-slate-900">{prod.name}</span>
+                              {normalShelf && (
+                                <span className="px-2 py-0.5 text-[11px] font-mono font-bold bg-indigo-50 text-indigo-800 border border-indigo-200 rounded">
+                                  Raf: {normalShelf}
+                                </span>
+                              )}
+                            </div>
+                            <div className="text-xs text-slate-500 mt-1">
+                              {activeOperation === 'TRANSFER'
+                                ? 'Kaynak Raf Stoğu: '
+                                : 'Seçili Raf Stoğu: '}
+                              <strong className="text-slate-800">
+                                {selectedSrcShelfQty} {prod.unit}
+                              </strong>
+                            </div>
+                          </div>
+
+                          <button
+                            type="button"
+                            onClick={() => handleRemoveProduct(prod.id)}
+                            className="px-2.5 py-1.5 text-xs font-semibold text-red-600 hover:bg-red-50 rounded-lg"
+                          >
+                            Kaldır ✕
+                          </button>
+                        </div>
+
+                        <div
+                          className={`grid grid-cols-1 gap-3 pt-2 border-t border-slate-100 ${
+                            activeOperation === 'TRANSFER'
+                              ? 'sm:grid-cols-4'
+                              : 'sm:grid-cols-2'
+                          }`}
+                        >
+                          <div>
+                            <label className="block text-xs font-semibold text-slate-700 mb-1">
+                              {activeOperation === 'TRANSFER'
+                                ? `Kaynak Raf (${activeWarehouseObj?.name || activeWarehouseCode})`
+                                : 'İşlem Yapılacak Raf'}
+                            </label>
+                            <select
+                              required
+                              value={item.sourceLocationId}
+                              onChange={(e) =>
+                                handleItemSourceShelfChange(prod.id, e.target.value)
+                              }
+                              className="w-full rounded-lg border border-slate-300 px-3 py-2 text-xs sm:text-sm font-bold bg-white text-slate-900 focus:border-blue-600 focus:outline-none"
+                            >
+                              {twoSourceShelves.map((loc) => (
+                                <option key={loc.id} value={loc.id}>
+                                  Raf {loc.shelf_code}
+                                </option>
+                              ))}
+                            </select>
+                          </div>
+
+                          {activeOperation === 'TRANSFER' && (
+                            <>
+                              <div>
+                                <label className="block text-xs font-semibold text-slate-700 mb-1">
+                                  Hedef Depo
+                                </label>
+                                <select
+                                  value={item.targetWarehouse || activeWarehouseCode}
+                                  onChange={(e) =>
+                                    handleItemTargetWarehouseChange(
+                                      prod.id,
+                                      e.target.value
+                                    )
+                                  }
+                                  className="w-full rounded-lg border border-slate-300 px-3 py-2 text-xs sm:text-sm font-bold bg-white text-slate-900 focus:border-blue-600 focus:outline-none"
+                                >
+                                  {WAREHOUSES.map((w) => (
+                                    <option key={w.code} value={w.code}>
+                                      {w.name} ({w.code})
+                                    </option>
+                                  ))}
+                                </select>
+                              </div>
+
+                              <div>
+                                <label className="block text-xs font-semibold text-slate-700 mb-1">
+                                  Hedef Raf
+                                </label>
+                                <select
+                                  required
+                                  value={item.targetLocationId}
+                                  onChange={(e) =>
+                                    handleItemTargetShelfChange(prod.id, e.target.value)
+                                  }
+                                  className="w-full rounded-lg border border-slate-300 px-3 py-2 text-xs sm:text-sm font-bold bg-white text-slate-900 focus:border-blue-600 focus:outline-none"
+                                >
+                                  {twoTargetShelves.map((loc) => (
+                                    <option key={loc.id} value={loc.id}>
+                                      Raf {loc.shelf_code}
+                                    </option>
+                                  ))}
+                                </select>
+                              </div>
+                            </>
+                          )}
+
+                          <div>
+                            <label className="block text-xs font-semibold text-slate-700 mb-1">
+                              {activeOperation === 'SAYIM'
+                                ? `Sayılan Miktar (${prod.unit})`
+                                : `Miktar (${prod.unit})`}
+                            </label>
+                            <input
+                              type="number"
+                              min={activeOperation === 'SAYIM' ? '0' : '1'}
+                              required
+                              value={item.quantity}
+                              onChange={(e) =>
+                                handleQuantityChange(prod.id, e.target.value)
+                              }
+                              className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm font-bold text-right text-slate-900 focus:border-blue-600 focus:outline-none"
+                            />
+                          </div>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <div className="sm:col-span-2 flex gap-2">
+                  <input
+                    type="text"
+                    value={productSearch}
+                    onChange={(e) => setProductSearch(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.preventDefault();
+                        const exact = findProductByCode(productSearch);
+                        if (exact) {
+                          applyScannedCode(exact.sku, 'OPERATION');
+                        }
+                      }
+                    }}
+                    placeholder="Ürün kodu (KHV001), barkod, ürün adı veya marka ara..."
+                    className="flex-1 rounded-lg border border-slate-300 px-3.5 py-2 text-sm focus:border-blue-600 focus:outline-none"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setScannerTarget('OPERATION')}
+                    className="px-3.5 py-2 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold whitespace-nowrap shadow-sm transition"
+                  >
+                    Barkod Okut
+                  </button>
+                </div>
+                <select
+                  value={selectedCategory}
+                  onChange={(e) => setSelectedCategory(e.target.value)}
+                  className="rounded-lg border border-slate-300 px-3 py-2 text-sm bg-white focus:border-blue-600 focus:outline-none"
+                >
+                  <option value="ALL">Tüm Kategoriler</option>
+                  {categories.map((cat) => (
+                    <option key={cat} value={cat}>
+                      {cat}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div className="max-h-80 overflow-y-auto border border-slate-200 rounded-xl divide-y divide-slate-100">
+                {filteredProducts.length === 0 ? (
+                  similarProducts.length > 0 ? (
+                    <div className="p-3">
+                      <SimilarProductsBox
+                        query={productSearch}
+                        similarItems={similarProducts}
+                        onSelect={(prod) => handleAddProduct(prod.id)}
+                        isActionDisabled={(prod) =>
+                          selectedItems.some((i) => i.productId === prod.id)
+                        }
+                        actionLabel={(prod) =>
+                          selectedItems.some((i) => i.productId === prod.id)
+                            ? '✓ Eklendi'
+                            : '+ Listeye Ekle'
+                        }
+                        renderMeta={(prod) => {
+                          const normalShelf = Array.from(
+                            getProductNormalShelfCodes(prod, stocks, locations)
+                          ).join(', ');
+                          const kCode = getCategoryQuarantineShelfCode(prod.category);
+                          return (
+                            <>
+                              {prod.brand} • {prod.category} • Raf:{' '}
+                              <strong>{normalShelf || '-'}</strong>
+                              {kCode ? ` • K Bloğu: ${kCode}` : ''} • Depo Toplam:{' '}
+                              <strong>
+                                {warehouseTotalStockMap.get(prod.id) ?? 0} {prod.unit}
+                              </strong>
+                            </>
+                          );
+                        }}
+                      />
+                    </div>
+                  ) : (
+                    <div className="py-8 text-center text-xs text-slate-500">
+                      Arama kriterine uygun veya benzer sistem ürünü bulunamadı.
+                    </div>
+                  )
+                ) : (
+                  filteredProducts.map((prod) => {
+                    const isAdded = selectedItems.some((i) => i.productId === prod.id);
+                    const normalShelf = Array.from(
+                      getProductNormalShelfCodes(prod, stocks, locations)
+                    ).join(', ');
+                    const kCode = getCategoryQuarantineShelfCode(prod.category);
+                    const totalWhQty = warehouseTotalStockMap.get(prod.id) ?? 0;
+
+                    return (
+                      <div
+                        key={prod.id}
+                        className={`p-3.5 flex flex-wrap items-center justify-between gap-3 ${
+                          isAdded ? 'bg-blue-50/60' : 'hover:bg-slate-50'
+                        }`}
+                      >
                         <div>
                           <div className="flex flex-wrap items-center gap-2">
                             <span className="px-2 py-0.5 text-xs font-mono font-bold bg-slate-900 text-white rounded">
                               {prod.sku}
                             </span>
-                            <span className="font-bold text-sm text-slate-900">{prod.name}</span>
+                            <span className="font-semibold text-sm text-slate-900">{prod.name}</span>
                             {normalShelf && (
                               <span className="px-2 py-0.5 text-[11px] font-mono font-bold bg-indigo-50 text-indigo-800 border border-indigo-200 rounded">
                                 Raf: {normalShelf}
                               </span>
                             )}
                           </div>
-                          <div className="text-xs text-slate-500 mt-1">
-                            {activeOperation === 'TRANSFER'
-                              ? 'Kaynak Raf Stoğu: '
-                              : 'Seçili Raf Stoğu: '}
-                            <strong className="text-slate-800">
-                              {selectedSrcShelfQty} {prod.unit}
+                          <div className="text-xs text-slate-500 mt-0.5">
+                            {prod.brand} • {prod.category}
+                            {kCode ? ` • K Bloğu: ${kCode}` : ''} • Depo Toplam:{' '}
+                            <strong>
+                              {totalWhQty} {prod.unit}
                             </strong>
                           </div>
                         </div>
 
                         <button
                           type="button"
-                          onClick={() => handleRemoveProduct(prod.id)}
-                          className="px-2.5 py-1.5 text-xs font-semibold text-red-600 hover:bg-red-50 rounded-lg"
+                          disabled={isAdded}
+                          onClick={() => handleAddProduct(prod.id)}
+                          className={`px-3.5 py-1.5 rounded-lg text-xs font-bold transition ${
+                            isAdded
+                              ? 'bg-emerald-100 text-emerald-800 cursor-default'
+                              : 'bg-blue-600 hover:bg-blue-700 text-white'
+                          }`}
                         >
-                          Kaldır ✕
+                          {isAdded ? '✓ Eklendi' : '+ Listeye Ekle'}
                         </button>
                       </div>
-
-                      <div
-                        className={`grid grid-cols-1 gap-3 pt-2 border-t border-slate-100 ${
-                          activeOperation === 'TRANSFER'
-                            ? 'sm:grid-cols-4'
-                            : 'sm:grid-cols-2'
-                        }`}
-                      >
-                        <div>
-                          <label className="block text-xs font-semibold text-slate-700 mb-1">
-                            {activeOperation === 'TRANSFER'
-                              ? `Kaynak Raf (${activeWarehouseObj?.name || activeWarehouseCode})`
-                              : 'İşlem Yapılacak Raf'}
-                          </label>
-                          <select
-                            required
-                            value={item.sourceLocationId}
-                            onChange={(e) =>
-                              handleItemSourceShelfChange(prod.id, e.target.value)
-                            }
-                            className="w-full rounded-lg border border-slate-300 px-3 py-2 text-xs sm:text-sm font-bold bg-white text-slate-900 focus:border-blue-600 focus:outline-none"
-                          >
-                            {twoSourceShelves.map((loc) => (
-                              <option key={loc.id} value={loc.id}>
-                                Raf {loc.shelf_code}
-                              </option>
-                            ))}
-                          </select>
-                        </div>
-
-                        {activeOperation === 'TRANSFER' && (
-                          <>
-                            <div>
-                              <label className="block text-xs font-semibold text-slate-700 mb-1">
-                                Hedef Depo
-                              </label>
-                              <select
-                                value={item.targetWarehouse || activeWarehouseCode}
-                                onChange={(e) =>
-                                  handleItemTargetWarehouseChange(
-                                    prod.id,
-                                    e.target.value
-                                  )
-                                }
-                                className="w-full rounded-lg border border-slate-300 px-3 py-2 text-xs sm:text-sm font-bold bg-white text-slate-900 focus:border-blue-600 focus:outline-none"
-                              >
-                                {WAREHOUSES.map((w) => (
-                                  <option key={w.code} value={w.code}>
-                                    {w.name} ({w.code})
-                                  </option>
-                                ))}
-                              </select>
-                            </div>
-
-                            <div>
-                              <label className="block text-xs font-semibold text-slate-700 mb-1">
-                                Hedef Raf
-                              </label>
-                              <select
-                                required
-                                value={item.targetLocationId}
-                                onChange={(e) =>
-                                  handleItemTargetShelfChange(prod.id, e.target.value)
-                                }
-                                className="w-full rounded-lg border border-slate-300 px-3 py-2 text-xs sm:text-sm font-bold bg-white text-slate-900 focus:border-blue-600 focus:outline-none"
-                              >
-                                {twoTargetShelves.map((loc) => (
-                                  <option key={loc.id} value={loc.id}>
-                                    Raf {loc.shelf_code}
-                                  </option>
-                                ))}
-                              </select>
-                            </div>
-                          </>
-                        )}
-
-                        <div>
-                          <label className="block text-xs font-semibold text-slate-700 mb-1">
-                            {activeOperation === 'SAYIM'
-                              ? `Sayılan Miktar (${prod.unit})`
-                              : `Miktar (${prod.unit})`}
-                          </label>
-                          <input
-                            type="number"
-                            min={activeOperation === 'SAYIM' ? '0' : '1'}
-                            required
-                            value={item.quantity}
-                            onChange={(e) =>
-                              handleQuantityChange(prod.id, e.target.value)
-                            }
-                            className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm font-bold text-right text-slate-900 focus:border-blue-600 focus:outline-none"
-                          />
-                        </div>
-                      </div>
-                    </div>
-                  );
-                })}
+                    );
+                  })
+                )}
               </div>
-            )}
-
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-              <div className="sm:col-span-2 flex gap-2">
-                <input
-                  type="text"
-                  value={productSearch}
-                  onChange={(e) => setProductSearch(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter') {
-                      e.preventDefault();
-                      const exact = findProductByCode(productSearch);
-                      if (exact) {
-                        applyScannedCode(exact.sku, 'OPERATION');
-                      }
-                    }
-                  }}
-                  placeholder="Ürün kodu (KHV001), barkod, ürün adı veya marka ara..."
-                  className="flex-1 rounded-lg border border-slate-300 px-3.5 py-2 text-sm focus:border-blue-600 focus:outline-none"
-                />
-                <button
-                  type="button"
-                  onClick={() => setScannerTarget('OPERATION')}
-                  className="px-3.5 py-2 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold whitespace-nowrap shadow-sm transition"
-                >
-                  Barkod Okut
-                </button>
-              </div>
-              <select
-                value={selectedCategory}
-                onChange={(e) => setSelectedCategory(e.target.value)}
-                className="rounded-lg border border-slate-300 px-3 py-2 text-sm bg-white focus:border-blue-600 focus:outline-none"
-              >
-                <option value="ALL">Tüm Kategoriler</option>
-                {categories.map((cat) => (
-                  <option key={cat} value={cat}>
-                    {cat}
-                  </option>
-                ))}
-              </select>
             </div>
 
-            <div className="max-h-80 overflow-y-auto border border-slate-200 rounded-xl divide-y divide-slate-100">
-              {filteredProducts.length === 0 ? (
-                similarProducts.length > 0 ? (
-                  <div className="p-3">
-                    <SimilarProductsBox
-                      query={productSearch}
-                      similarItems={similarProducts}
-                      onSelect={(prod) => handleAddProduct(prod.id)}
-                      isActionDisabled={(prod) =>
-                        selectedItems.some((i) => i.productId === prod.id)
-                      }
-                      actionLabel={(prod) =>
-                        selectedItems.some((i) => i.productId === prod.id)
-                          ? '✓ Eklendi'
-                          : '+ Listeye Ekle'
-                      }
-                      renderMeta={(prod) => {
-                        const normalShelf = Array.from(
-                          getProductNormalShelfCodes(prod, stocks, locations)
-                        ).join(', ');
-                        const kCode = getCategoryQuarantineShelfCode(prod.category);
-                        return (
-                          <>
-                            {prod.brand} • {prod.category} • Raf:{' '}
-                            <strong>{normalShelf || '-'}</strong>
-                            {kCode ? ` • K Bloğu: ${kCode}` : ''} • Depo Toplam:{' '}
-                            <strong>
-                              {warehouseTotalStockMap.get(prod.id) ?? 0} {prod.unit}
-                            </strong>
-                          </>
-                        );
-                      }}
-                    />
-                  </div>
-                ) : (
-                  <div className="py-8 text-center text-xs text-slate-500">
-                    Arama kriterine uygun veya benzer sistem ürünü bulunamadı.
-                  </div>
-                )
-              ) : (
-                filteredProducts.map((prod) => {
-                  const isAdded = selectedItems.some((i) => i.productId === prod.id);
-                  const normalShelf = Array.from(
-                    getProductNormalShelfCodes(prod, stocks, locations)
-                  ).join(', ');
-                  const kCode = getCategoryQuarantineShelfCode(prod.category);
-                  const totalWhQty = warehouseTotalStockMap.get(prod.id) ?? 0;
-
-                  return (
-                    <div
-                      key={prod.id}
-                      className={`p-3.5 flex flex-wrap items-center justify-between gap-3 ${
-                        isAdded ? 'bg-blue-50/60' : 'hover:bg-slate-50'
-                      }`}
-                    >
-                      <div>
-                        <div className="flex flex-wrap items-center gap-2">
-                          <span className="px-2 py-0.5 text-xs font-mono font-bold bg-slate-900 text-white rounded">
-                            {prod.sku}
-                          </span>
-                          <span className="font-semibold text-sm text-slate-900">{prod.name}</span>
-                          {normalShelf && (
-                            <span className="px-2 py-0.5 text-[11px] font-mono font-bold bg-indigo-50 text-indigo-800 border border-indigo-200 rounded">
-                              Raf: {normalShelf}
-                            </span>
-                          )}
-                        </div>
-                        <div className="text-xs text-slate-500 mt-0.5">
-                          {prod.brand} • {prod.category}
-                          {kCode ? ` • K Bloğu: ${kCode}` : ''} • Depo Toplam:{' '}
-                          <strong>
-                            {totalWhQty} {prod.unit}
-                          </strong>
-                        </div>
-                      </div>
-
-                      <button
-                        type="button"
-                        disabled={isAdded}
-                        onClick={() => handleAddProduct(prod.id)}
-                        className={`px-3.5 py-1.5 rounded-lg text-xs font-bold transition ${
-                          isAdded
-                            ? 'bg-emerald-100 text-emerald-800 cursor-default'
-                            : 'bg-blue-600 hover:bg-blue-700 text-white'
-                        }`}
-                      >
-                        {isAdded ? '✓ Eklendi' : '+ Listeye Ekle'}
-                      </button>
-                    </div>
-                  );
-                })
-              )}
+            {/* 4. İŞLEM NOTU */}
+            <div className="bg-white rounded-xl p-5 shadow-sm border border-slate-200 space-y-2">
+              <label className="block text-xs font-semibold text-slate-700">
+                İşlem Notu / Açıklama (İsteğe Bağlı)
+              </label>
+              <input
+                type="text"
+                value={note}
+                onChange={(e) => setNote(e.target.value)}
+                placeholder="Örn: İrsaliye no, depo transferi veya sayım açıklaması"
+                className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:border-blue-600 focus:outline-none"
+              />
             </div>
-          </div>
 
-          {/* 4. İŞLEM NOTU */}
-          <div className="bg-white rounded-xl p-5 shadow-sm border border-slate-200 space-y-2">
-            <label className="block text-xs font-semibold text-slate-700">
-              İşlem Notu / Açıklama (İsteğe Bağlı)
-            </label>
-            <input
-              type="text"
-              value={note}
-              onChange={(e) => setNote(e.target.value)}
-              placeholder="Örn: İrsaliye no, depo transferi veya sayım açıklaması"
-              className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:border-blue-600 focus:outline-none"
-            />
-          </div>
-
-          <button
-            type="submit"
-            disabled={submitting}
-            className="w-full bg-blue-600 hover:bg-blue-700 disabled:bg-blue-400 text-white font-bold py-3.5 rounded-xl shadow-sm transition"
-          >
-            {submitting
-              ? 'İşlem Uygulanıyor...'
-              : `${OPERATIONS.find((o) => o.id === activeOperation)?.label} İşlemini Kaydet`}
-          </button>
-        </form>
-      )}
+            <button
+              type="submit"
+              disabled={submitting}
+              className="w-full bg-blue-600 hover:bg-blue-700 disabled:bg-blue-400 text-white font-bold py-3.5 rounded-xl shadow-sm transition"
+            >
+              {submitting
+                ? 'İşlem Uygulanıyor...'
+                : `${OPERATIONS.find((o) => o.id === activeOperation)?.label} İşlemini Kaydet`}
+            </button>
+          </form>
+        )}
+      </div>
     </div>
   );
 }

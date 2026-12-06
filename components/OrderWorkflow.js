@@ -16,6 +16,12 @@ import {
   getProductNormalShelfCodes,
   validateProductShelfAssignment,
 } from '@/lib/shelfRules';
+import {
+  notifyOrderStatusUpdated,
+  notifySupplyOrderApprovalRequested,
+  notifySupplyOrderApproved,
+  notifyWatchersOnStockReplenished,
+} from '@/lib/notifications';
 
 const WAREHOUSES = [
   { code: 'DEPO-1', name: 'Pamukkale Depo', district: 'Pamukkale / Denizli' },
@@ -80,6 +86,8 @@ export default function OrderWorkflow({
   const isSupervisor = profile?.role === 'sorumlu';
   const isPersonnel = profile?.role === 'personel';
   const assignedWarehouse = isPersonnel ? profile?.assigned_warehouse || '' : '';
+  const currentUserId = session?.user?.id || null;
+  const currentUserName = profile?.full_name || session?.user?.email || 'Kullanıcı';
 
   const [subView, setSubView] = useState(initialSubView || 'MENU');
 
@@ -88,6 +96,12 @@ export default function OrderWorkflow({
       setSubView(initialSubView);
     }
   }, [initialSubView]);
+
+  useEffect(() => {
+    if (typeof window !== 'undefined') {
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    }
+  }, [subView]);
 
   const [orders, setOrders] = useState([]);
   const [orderItems, setOrderItems] = useState([]);
@@ -117,6 +131,9 @@ export default function OrderWorkflow({
         }))
       );
     }
+    if (typeof window !== 'undefined') {
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    }
   }, [prefillSupplyOrder, isPersonnel]);
 
   const [productSearch, setProductSearch] = useState('');
@@ -134,7 +151,7 @@ export default function OrderWorkflow({
   // Sipariş özeti ve 3 butonlu onay penceresi (Vazgeç / Düzenle / Onay)
   const [confirmOrderModal, setConfirmOrderModal] = useState(null);
 
-  // Sonuç penceresi ("İşleminiz Onaylandı" / "İşleminiz İptal Edildi")
+  // Sonuç penceresi ("İşleminiz Onaylandı" / "Siparişiniz İsteğe Alındı" / "İşleminiz İptal Edildi")
   const [orderResultModal, setOrderResultModal] = useState(null);
 
   const [submitting, setSubmitting] = useState(false);
@@ -454,6 +471,65 @@ export default function OrderWorkflow({
     }
   }
 
+  // Sorumlulara personel tedarik siparişi onay bildirimi gönderir (Ana bildirim paneline düşer)
+  async function sendSupervisorOrderApprovalNotification({
+    orderId,
+    orderCode,
+    warehouseCode,
+    warehouseName,
+    partyName: supplierName,
+    itemCount,
+  }) {
+    try {
+      await notifySupplyOrderApprovalRequested({
+        orderId,
+        orderCode,
+        warehouseCode,
+        warehouseName,
+        partyName: supplierName,
+        itemCount,
+        requesterId: currentUserId,
+        requesterName: currentUserName,
+      });
+    } catch (_err) {
+      // Bildirim hatası sipariş akışını engellemez
+    }
+  }
+
+  // Sorumlu siparişi onayladığında veya durumunu güncellediğinde YALNIZCA ilgili deponun personeline ve sorumlulara bildirim gönderir
+  async function sendOrderStatusNotificationToScopedRecipients(order, nextStatus) {
+    const isApprovedFromPending =
+      order.status === 'Sorumlu Onayı Bekliyor' &&
+      nextStatus === 'Onaylandı / Hazırlanıyor';
+
+    try {
+      if (isApprovedFromPending) {
+        await notifySupplyOrderApproved({
+          order,
+          orderId: order.id,
+          orderCode: order.order_code,
+          warehouseCode: order.warehouse_code,
+          warehouseName: order.warehouse_name,
+          partyName: order.party_name,
+          createdBy: order.created_by,
+          requesterId: order.created_by,
+          approvedById: currentUserId,
+          approvedByName: currentUserName,
+        });
+        return;
+      }
+
+      await notifyOrderStatusUpdated({
+        order,
+        nextStatus,
+        updatedById: currentUserId,
+        updatedByName: currentUserName,
+      });
+    } catch (_err) {
+      // Bildirim hatası durum güncellemesini engellemez
+    }
+  }
+
   // Form gönderildiğinde önce doğrulama yapıp 3 butonlu Sipariş Özeti ve Onay Penceresini açar
   function handleCreateOrder(e) {
     e.preventDefault();
@@ -555,6 +631,8 @@ export default function OrderWorkflow({
       initialStatus,
       items,
     } = confirmOrderModal;
+
+    const isPendingSupervisorApproval = !isCustomerOrder && isPersonnel;
 
     try {
       const prefix = isCustomerOrder ? 'MLS' : 'TDR';
@@ -658,6 +736,18 @@ export default function OrderWorkflow({
 
       if (itemsErr) throw itemsErr;
 
+      // Personel tedarik siparişi oluşturduysa sorumluların ana bildirim paneline onay bildirimi gönder
+      if (isPendingSupervisorApproval) {
+        await sendSupervisorOrderApprovalNotification({
+          orderId: insertedOrder.id,
+          orderCode,
+          warehouseCode,
+          warehouseName,
+          partyName: orderPartyName,
+          itemCount: items.length,
+        });
+      }
+
       setConfirmOrderModal(null);
       setPartyName('');
       setNote('');
@@ -665,13 +755,21 @@ export default function OrderWorkflow({
       await loadOrders();
       if (onReloadData) await onReloadData();
 
-      setOrderResultModal({
-        status: 'APPROVED',
-        title: 'İşleminiz Onaylandı',
-        message: `${orderCode} numaralı ${
-          isCustomerOrder ? 'müşteri siparişi' : 'tedarik siparişi'
-        } (${warehouseName} • ${orderPartyName}) başarıyla oluşturuldu.`,
-      });
+      if (isPendingSupervisorApproval) {
+        setOrderResultModal({
+          status: 'PENDING_APPROVAL',
+          title: 'Siparişiniz İsteğe Alındı',
+          message: `Siparişiniz isteğe alındı, onaylanınca size haber verilecek. (${orderCode} • ${warehouseName} • ${orderPartyName})`,
+        });
+      } else {
+        setOrderResultModal({
+          status: 'APPROVED',
+          title: 'İşleminiz Onaylandı',
+          message: `${orderCode} numaralı ${
+            isCustomerOrder ? 'müşteri siparişi' : 'tedarik siparişi'
+          } (${warehouseName} • ${orderPartyName}) başarıyla oluşturuldu.`,
+        });
+      }
     } catch (err) {
       setConfirmOrderModal(null);
       setFeedback({
@@ -753,8 +851,9 @@ export default function OrderWorkflow({
           : { data: null };
         const afterFirstQty = Number(afterRow?.quantity ?? 0);
 
+        const isInbound = String(order.order_type || '').toUpperCase().startsWith('TEDAR');
+
         if (afterFirstQty === beforeFirstQty) {
-          const isInbound = String(order.order_type || '').toUpperCase().startsWith('TEDAR');
           for (const it of ordItems) {
             const targetLoc = resolveItemTargetLoc(it);
             if (!targetLoc) continue;
@@ -782,9 +881,51 @@ export default function OrderWorkflow({
                 quantity: newQty,
               });
             }
+
+            if (isInbound && qty > 0) {
+              const prod = productMap.get(it.product_id);
+              if (prod) {
+                await notifyWatchersOnStockReplenished({
+                  productId: prod.id,
+                  productSku: prod.sku,
+                  productName: prod.name,
+                  unit: prod.unit,
+                  warehouseCode: order.warehouse_code,
+                  warehouseName: order.warehouse_name || order.warehouse_code,
+                  newStockQty: newQty,
+                  updatedById: currentUserId,
+                  updatedByName: currentUserName,
+                });
+              }
+            }
+          }
+        } else if (isInbound) {
+          for (const it of ordItems) {
+            const prod = productMap.get(it.product_id);
+            const targetLoc = resolveItemTargetLoc(it);
+            const qty = Number(it.quantity || 0);
+            if (prod && qty > 0) {
+              const updatedQty = targetLoc
+                ? getShelfStock(prod.id, targetLoc.id) + qty
+                : qty;
+              await notifyWatchersOnStockReplenished({
+                productId: prod.id,
+                productSku: prod.sku,
+                productName: prod.name,
+                unit: prod.unit,
+                warehouseCode: order.warehouse_code,
+                warehouseName: order.warehouse_name || order.warehouse_code,
+                newStockQty: updatedQty,
+                updatedById: currentUserId,
+                updatedByName: currentUserName,
+              });
+            }
           }
         }
       }
+
+      // Yalnızca ilgili deponun personeline ve sorumlulara durum bildirimi gönder
+      await sendOrderStatusNotificationToScopedRecipients(order, nextStatus);
 
       setFeedback({
         type: 'success',
@@ -803,7 +944,7 @@ export default function OrderWorkflow({
   }
 
   return (
-    <div className="space-y-5">
+    <div key={subView} className="space-y-5 page-enter">
       <BarcodeScannerModal
         isOpen={scannerOpen}
         onClose={() => setScannerOpen(false)}
@@ -837,6 +978,12 @@ export default function OrderWorkflow({
             </div>
 
             <div className="p-5 space-y-4">
+              {!confirmOrderModal.isCustomerOrder && isPersonnel && (
+                <div className="p-3 rounded-xl bg-amber-50 border border-amber-300 text-xs font-semibold text-amber-900">
+                  Bilgi: Personel tarafından oluşturulan tedarik siparişleri sorumlu onayına iletilir; onaylandığında size bildirim gönderilecektir.
+                </div>
+              )}
+
               <div className="p-3.5 rounded-xl bg-slate-50 border border-slate-200 grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-xs">
                 <div>
                   <span className="text-slate-500 block">İlgili Depo</span>
@@ -957,13 +1104,15 @@ export default function OrderWorkflow({
         </div>
       )}
 
-      {/* SİPARİŞ SONUÇ PENCERESİ ("İŞLEMİNİZ ONAYLANDI" / "İŞLEMİNİZ İPTAL EDİLDİ") */}
+      {/* SİPARİŞ SONUÇ PENCERESİ ("İŞLEMİNİZ ONAYLANDI" / "SİPARİŞİNİZ İSTEĞE ALINDI" / "İŞLEMİNİZ İPTAL EDİLDİ") */}
       {orderResultModal && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/80 px-4">
           <div
             className={`w-full max-w-md bg-white rounded-2xl shadow-2xl border-2 overflow-hidden ${
               orderResultModal.status === 'APPROVED'
                 ? 'border-emerald-400'
+                : orderResultModal.status === 'PENDING_APPROVAL'
+                ? 'border-amber-400'
                 : 'border-red-300'
             }`}
           >
@@ -971,6 +1120,8 @@ export default function OrderWorkflow({
               className={`px-5 py-4 text-white flex items-center justify-between ${
                 orderResultModal.status === 'APPROVED'
                   ? 'bg-emerald-600'
+                  : orderResultModal.status === 'PENDING_APPROVAL'
+                  ? 'bg-amber-500'
                   : 'bg-red-600'
               }`}
             >
@@ -985,6 +1136,12 @@ export default function OrderWorkflow({
             </div>
 
             <div className="p-5 space-y-4">
+              {orderResultModal.status === 'PENDING_APPROVAL' && (
+                <div className="p-3 rounded-xl bg-amber-50 border border-amber-200 text-xs font-bold text-amber-900">
+                  Sorumlu Onayı Bekliyor • Onaylandığında bildirim kutunuza haber verilecektir.
+                </div>
+              )}
+
               <p className="text-xs sm:text-sm font-medium text-slate-700 leading-relaxed">
                 {orderResultModal.message}
               </p>
@@ -996,6 +1153,8 @@ export default function OrderWorkflow({
                   className={`px-6 py-2.5 rounded-xl text-white text-xs sm:text-sm font-bold shadow-sm ${
                     orderResultModal.status === 'APPROVED'
                       ? 'bg-emerald-600 hover:bg-emerald-700'
+                      : orderResultModal.status === 'PENDING_APPROVAL'
+                      ? 'bg-amber-600 hover:bg-amber-700'
                       : 'bg-slate-900 hover:bg-slate-800'
                   }`}
                 >
@@ -1488,6 +1647,12 @@ export default function OrderWorkflow({
                 </button>
               )}
             </div>
+
+            {subView === 'SIPARIS_VER' && isPersonnel && (
+              <div className="p-3 rounded-xl bg-amber-50 border border-amber-200 text-xs font-medium text-amber-900">
+                Not: Oluşturduğunuz tedarik siparişleri önce sorumlu onayına iletilir; onaylandığında size bildirim gönderilir.
+              </div>
+            )}
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
               {subView === 'SIPARIS_AL' && (
