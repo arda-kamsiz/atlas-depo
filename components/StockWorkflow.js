@@ -15,11 +15,7 @@ import {
   getProductNormalShelfCodes,
   validateProductShelfAssignment,
 } from '@/lib/shelfRules';
-import {
-  notifyInsufficientStock,
-  notifyTransferApprovalRequested,
-  notifyWatchersOnStockReplenished,
-} from '@/lib/notifications';
+import { notifyInsufficientStock } from '@/lib/notifications';
 
 const WAREHOUSES = [
   { code: 'DEPO-1', name: 'Pamukkale Depo', district: 'Pamukkale / Denizli' },
@@ -576,7 +572,6 @@ export default function StockWorkflow({
     }
   }
 
-  // Onay modalından "Onay" tıklandığında veritabanına işleyen veya personel depolar arası transferinde onay isteği gönderen fonksiyon
   async function commitItemsToDatabase(summaryPayload) {
     const itemsToProcess = summaryPayload?.items;
     const batchKey = summaryPayload?.batchIdempotencyKey || generateBatchKey();
@@ -590,7 +585,7 @@ export default function StockWorkflow({
     setSubmitting(true);
 
     try {
-      // Personel başka bir depoya transfer yapıyorsa stoğu hemen düşme; hedef depo personeline onay bildirimi gönder
+      // Personel başka bir depoya transfer yapıyorsa atomik create_transfer_request RPC'sini çağır
       if (isPersonnel && opType === 'TRANSFER') {
         const crossWarehouseItems = itemsToProcess.filter((it) => {
           const tgtLoc = locationMap.get(Number(it.targetLocationId));
@@ -619,49 +614,37 @@ export default function StockWorkflow({
               WAREHOUSES.find((w) => w.code === tgtWhCode)?.name || tgtWhCode;
             targetNames.push(tgtWhName);
 
-            const requestId = `TRF-${Date.now().toString().slice(-6)}-${tgtWhCode}`;
-            const formattedItems = groupItems.map((it) => {
-              const prod = productMap.get(it.productId);
-              const srcLoc = locationMap.get(Number(it.sourceLocationId));
-              const tgtLoc = locationMap.get(Number(it.targetLocationId));
-              return {
-                productId: it.productId,
-                productSku: prod?.sku || '',
-                productName: prod?.name || '',
-                unit: prod?.unit || 'Adet',
-                quantity: Number(it.quantity),
-                sourceLocationId: Number(it.sourceLocationId),
-                sourceShelfCode: srcLoc?.shelf_code || '-',
-                targetLocationId: Number(it.targetLocationId),
-                targetShelfCode: tgtLoc?.shelf_code || '-',
-              };
-            });
+            const formattedItems = groupItems.map((it) => ({
+              productId: Number(it.productId),
+              sourceLocationId: Number(it.sourceLocationId),
+              targetLocationId: Number(it.targetLocationId),
+              quantity: Number(it.quantity),
+            }));
 
-            await notifyTransferApprovalRequested({
-              requestId,
-              batchIdempotencyKey: batchKey,
-              requesterId: currentUserId,
-              requesterName: currentUserName,
-              requesterEmail: currentUserEmail,
-              requesterRole: profile?.role || 'personel',
-              sourceWarehouseCode: activeWarehouseCode,
-              sourceWarehouseName: activeWarehouseObj?.name || activeWarehouseCode,
-              targetWarehouseCode: tgtWhCode,
-              targetWarehouseName: tgtWhName,
-              note: opNote,
-              items: formattedItems,
-            });
+            const { error: reqErr } = await supabase.rpc(
+              'create_transfer_request',
+              {
+                p_batch_idempotency_key: batchKey,
+                p_source_warehouse_code: activeWarehouseCode,
+                p_source_warehouse_name: activeWarehouseObj?.name || activeWarehouseCode,
+                p_target_warehouse_code: tgtWhCode,
+                p_target_warehouse_name: tgtWhName,
+                p_note: opNote,
+                p_items: formattedItems,
+              }
+            );
+
+            if (reqErr) throw reqErr;
           }
 
           // Aynı listede kendi deposu içi raf transferi de varsa onları hemen uygula
           for (const item of sameWarehouseItems) {
-            const prod = productMap.get(item.productId);
             const qty = Number(item.quantity);
             const srcLocIdNum = Number(item.sourceLocationId);
             const tgtLocIdNum = Number(item.targetLocationId);
             const itemIdempotencyKey = `${batchKey}:${item.productId}:${srcLocIdNum}:${tgtLocIdNum}`;
 
-            const { data: rpcResult, error: rpcErr } = await supabase.rpc(
+            const { error: rpcErr } = await supabase.rpc(
               'execute_stock_movement',
               {
                 p_idempotency_key: itemIdempotencyKey,
@@ -677,23 +660,10 @@ export default function StockWorkflow({
               }
             );
             if (rpcErr) throw rpcErr;
+          }
 
-            if (rpcResult?.status !== 'duplicate' && qty > 0 && prod) {
-              const newTgtQty = Number(
-                rpcResult?.new_tgt_qty ?? getShelfStock(item.productId, tgtLocIdNum) + qty
-              );
-              await notifyWatchersOnStockReplenished({
-                productId: prod.id,
-                productSku: prod.sku,
-                productName: prod.name,
-                unit: prod.unit,
-                warehouseCode: activeWarehouseCode,
-                warehouseName: activeWarehouseObj?.name || activeWarehouseCode,
-                newStockQty: newTgtQty,
-                updatedById: currentUserId,
-                updatedByName: currentUserName,
-              });
-            }
+          if (typeof window !== 'undefined') {
+            window.dispatchEvent(new Event('atlas-notifications-updated'));
           }
 
           setConfirmSummaryModal(null);
@@ -717,7 +687,6 @@ export default function StockWorkflow({
       }
 
       for (const item of itemsToProcess) {
-        const prod = productMap.get(item.productId);
         const qty = Number(item.quantity);
         const srcLocIdNum = Number(item.sourceLocationId);
         const tgtLocIdNum = Number(item.targetLocationId);
@@ -731,7 +700,7 @@ export default function StockWorkflow({
             ? opNote || 'Sayım - düzeltme işlemi'
             : opNote || null;
 
-        const { data: rpcResult, error: rpcErr } = await supabase.rpc(
+        const { error: rpcErr } = await supabase.rpc(
           'execute_stock_movement',
           {
             p_idempotency_key: itemIdempotencyKey,
@@ -755,59 +724,6 @@ export default function StockWorkflow({
         );
 
         if (rpcErr) throw rpcErr;
-
-        if (rpcResult?.status === 'duplicate') {
-          continue;
-        }
-
-        const prevQtyFromDb = Number(rpcResult?.previous_qty ?? 0);
-        const newQtyFromDb = Number(rpcResult?.new_qty ?? 0);
-
-        if (opType === 'GIRIS' && qty > 0 && prod) {
-          await notifyWatchersOnStockReplenished({
-            productId: prod.id,
-            productSku: prod.sku,
-            productName: prod.name,
-            unit: prod.unit,
-            warehouseCode: activeWarehouseCode,
-            warehouseName: activeWarehouseObj?.name || activeWarehouseCode,
-            newStockQty: newQtyFromDb,
-            updatedById: currentUserId,
-            updatedByName: currentUserName,
-          });
-        } else if (opType === 'TRANSFER' && qty > 0 && prod) {
-          const tgtLocObj = locationMap.get(tgtLocIdNum);
-          const tgtWhCode = tgtLocObj?.warehouse_code || activeWarehouseCode;
-          const tgtWhName =
-            WAREHOUSES.find((w) => w.code === tgtWhCode)?.name || tgtWhCode;
-          const newTgtQty = Number(
-            rpcResult?.new_tgt_qty ?? getShelfStock(item.productId, tgtLocIdNum) + qty
-          );
-
-          await notifyWatchersOnStockReplenished({
-            productId: prod.id,
-            productSku: prod.sku,
-            productName: prod.name,
-            unit: prod.unit,
-            warehouseCode: tgtWhCode,
-            warehouseName: tgtWhName,
-            newStockQty: newTgtQty,
-            updatedById: currentUserId,
-            updatedByName: currentUserName,
-          });
-        } else if (opType === 'SAYIM' && newQtyFromDb > prevQtyFromDb && prod) {
-          await notifyWatchersOnStockReplenished({
-            productId: prod.id,
-            productSku: prod.sku,
-            productName: prod.name,
-            unit: prod.unit,
-            warehouseCode: activeWarehouseCode,
-            warehouseName: activeWarehouseObj?.name || activeWarehouseCode,
-            newStockQty: newQtyFromDb,
-            updatedById: currentUserId,
-            updatedByName: currentUserName,
-          });
-        }
       }
 
       const opLabel =
@@ -839,199 +755,35 @@ export default function StockWorkflow({
     }
   }
 
+  // Atomik ve yetki kontrollü revert_stock_transaction RPC çağrısı
   async function handleConfirmRevertTransaction() {
     if (!cancelTxModal || revertLockRef.current || cancellingTxId) return;
-    const { tx, product, srcLoc, tgtLoc, txType, qty } = cancelTxModal;
+    const { tx, product, txType } = cancelTxModal;
 
     revertLockRef.current = true;
     setCancellingTxId(tx.id);
     setFeedback(null);
 
     try {
-      const revertIdempotencyKey = `REVERT:${tx.id}`;
+      const { data: rpcRes, error: rpcErr } = await supabase.rpc(
+        'revert_stock_transaction',
+        { p_tx_id: String(tx.id) }
+      );
 
-      const { data: existingRevert } = await supabase
-        .from('stock_transactions')
-        .select('id')
-        .eq('idempotency_key', revertIdempotencyKey)
-        .maybeSingle();
-
-      if (existingRevert) {
-        setCancelTxModal(null);
-        if (onReloadData) await onReloadData(session?.user?.id);
-        return;
-      }
-
-      const fetchCurrentQty = async (locId) => {
-        const { data } = await supabase
-          .from('stocks')
-          .select('id, quantity')
-          .eq('product_id', tx.product_id)
-          .eq('location_id', locId)
-          .maybeSingle();
-        return {
-          rowId: data?.id || null,
-          qty: Number(data?.quantity ?? 0),
-        };
-      };
-
-      const upsertShelfQty = async (locId, nextQty, existingRowId) => {
-        if (existingRowId) {
-          const { error } = await supabase
-            .from('stocks')
-            .update({ quantity: nextQty })
-            .eq('id', existingRowId);
-          if (error) throw error;
-        } else {
-          const { error } = await supabase.from('stocks').insert({
-            product_id: tx.product_id,
-            location_id: locId,
-            quantity: nextQty,
-          });
-          if (error) throw error;
-        }
-      };
-
-      let logSrcId = null;
-      let logTgtId = null;
-      let logPrevQty = 0;
-      let logNewQty = 0;
-
-      if (txType === 'GIRIS') {
-        if (!tgtLoc) throw new Error('Giriş yapılan raf bilgisi bulunamadı.');
-        const cur = await fetchCurrentQty(tgtLoc.id);
-        if (cur.qty < qty) {
-          throw new Error(
-            `Raftaki mevcut stok (${cur.qty} ${product?.unit || ''}) iptal edilecek miktardan (${qty}) az olduğu için bu giriş hareketi geri alınamaz.`
-          );
-        }
-        logPrevQty = cur.qty;
-        logNewQty = cur.qty - qty;
-        logSrcId = tgtLoc.id;
-        await upsertShelfQty(tgtLoc.id, logNewQty, cur.rowId);
-      } else if (txType === 'CIKIS') {
-        if (!srcLoc) throw new Error('Çıkış yapılan raf bilgisi bulunamadı.');
-        const cur = await fetchCurrentQty(srcLoc.id);
-        logPrevQty = cur.qty;
-        logNewQty = cur.qty + qty;
-        logTgtId = srcLoc.id;
-        await upsertShelfQty(srcLoc.id, logNewQty, cur.rowId);
-
-        if (product && logNewQty > logPrevQty) {
-          const whName =
-            WAREHOUSES.find((w) => w.code === srcLoc.warehouse_code)?.name ||
-            srcLoc.warehouse_code;
-          await notifyWatchersOnStockReplenished({
-            productId: product.id,
-            productSku: product.sku,
-            productName: product.name,
-            unit: product.unit,
-            warehouseCode: srcLoc.warehouse_code,
-            warehouseName: whName,
-            newStockQty: logNewQty,
-            updatedById: currentUserId,
-            updatedByName: currentUserName,
-          });
-        }
-      } else if (txType === 'TRANSFER') {
-        if (!srcLoc || !tgtLoc) {
-          throw new Error('Transfer kaynak veya hedef raf bilgisi eksik.');
-        }
-        const curTgt = await fetchCurrentQty(tgtLoc.id);
-        if (curTgt.qty < qty) {
-          throw new Error(
-            `Hedef raftaki mevcut stok (${curTgt.qty} ${product?.unit || ''}) transfer miktarından (${qty}) az olduğu için transfer iptal edilemez.`
-          );
-        }
-        const curSrc = await fetchCurrentQty(srcLoc.id);
-        logPrevQty = curTgt.qty;
-        logNewQty = curTgt.qty - qty;
-        logSrcId = tgtLoc.id;
-        logTgtId = srcLoc.id;
-
-        await upsertShelfQty(tgtLoc.id, curTgt.qty - qty, curTgt.rowId);
-        await upsertShelfQty(srcLoc.id, curSrc.qty + qty, curSrc.rowId);
-
-        if (product && qty > 0) {
-          const whName =
-            WAREHOUSES.find((w) => w.code === srcLoc.warehouse_code)?.name ||
-            srcLoc.warehouse_code;
-          await notifyWatchersOnStockReplenished({
-            productId: product.id,
-            productSku: product.sku,
-            productName: product.name,
-            unit: product.unit,
-            warehouseCode: srcLoc.warehouse_code,
-            warehouseName: whName,
-            newStockQty: curSrc.qty + qty,
-            updatedById: currentUserId,
-            updatedByName: currentUserName,
-          });
-        }
-      } else if (txType === 'SAYIM') {
-        const targetShelf = srcLoc || tgtLoc;
-        if (!targetShelf) throw new Error('Sayım yapılan raf bilgisi bulunamadı.');
-        const cur = await fetchCurrentQty(targetShelf.id);
-
-        const hasPrevAndNew =
-          tx.previous_qty !== null &&
-          tx.previous_qty !== undefined &&
-          tx.new_qty !== null &&
-          tx.new_qty !== undefined;
-
-        if (!hasPrevAndNew) {
-          throw new Error('Bu sayım kaydında önceki miktar bilgisi olmadığı için otomatik geri alınamıyor.');
-        }
-
-        const netDelta = Number(tx.new_qty) - Number(tx.previous_qty);
-        const restoredQty = cur.qty - netDelta;
-        if (restoredQty < 0) {
-          throw new Error(
-            `Mevcut raf stoğu (${cur.qty}) sonraki işlemler nedeniyle yetersiz olduğundan sayım farkı geri alınamaz.`
-          );
-        }
-
-        logPrevQty = cur.qty;
-        logNewQty = restoredQty;
-        logSrcId = targetShelf.id;
-        logTgtId = targetShelf.id;
-        await upsertShelfQty(targetShelf.id, restoredQty, cur.rowId);
-      } else {
-        throw new Error('Bu hareket türü iptal edilemez.');
-      }
-
-      const oldNote = String(tx.note || '').trim();
-      const updatedOldNote = oldNote
-        ? `${oldNote} • [İPTAL EDİLDİ]`
-        : '[İPTAL EDİLDİ]';
-      await supabase
-        .from('stock_transactions')
-        .update({ note: updatedOldNote })
-        .eq('id', tx.id);
-
-      const cancelNote = `[İPTAL REF #${tx.id}] ${
-        TX_TYPE_LABELS[txType]?.label || txType
-      } hareketi iptal edildi.`;
-
-      await supabase.from('stock_transactions').insert({
-        idempotency_key: revertIdempotencyKey,
-        tx_type: 'IPTAL',
-        product_id: tx.product_id,
-        quantity: qty,
-        source_location_id: logSrcId,
-        target_location_id: logTgtId,
-        previous_qty: logPrevQty,
-        new_qty: logNewQty,
-        note: cancelNote,
-        performed_by: currentUserId,
-        performer_email: currentUserEmail,
-        performer_role: profile?.role || null,
-      });
+      if (rpcErr) throw rpcErr;
 
       setCancelTxModal(null);
 
       if (onReloadData) {
         await onReloadData(session?.user?.id);
+      }
+
+      if (rpcRes?.status === 'already_reverted') {
+        setFeedback({
+          type: 'error',
+          text: 'Bu stok hareketi daha önce iptal edilmiş.',
+        });
+        return;
       }
 
       setOperationResultModal({
@@ -2133,7 +1885,7 @@ export default function StockWorkflow({
                   Son Stok Hareketleri ve İptal İşlemleri
                 </h3>
                 <p className="text-xs text-slate-500">
-                  Yanlış depo, raf veya ürün seçimiyle yapılan hareketleri geri alarak raf stoklarını düzeltebilirsiniz.
+                  Yanlış depo, raf veya ürün seçimiyle yapılan hareketleri geri alarak raf stoklarını düzeltebilirsiniz. Depolar arası transfer iptalleri yalnızca sorumlu/yönetici tarafından yapılabilir.
                 </p>
               </div>
               <span className="px-3 py-1 text-xs font-bold bg-purple-100 text-purple-800 rounded-full">
@@ -2194,6 +1946,13 @@ export default function StockWorkflow({
                   const cleanNote = String(row.note || '')
                     .replace(/\s*•?\s*\[İPTAL EDİLDİ\]/g, '')
                     .trim();
+
+                  const isCrossWarehouseTransfer =
+                    row.txType === 'TRANSFER' &&
+                    row.srcLoc?.warehouse_code &&
+                    row.tgtLoc?.warehouse_code &&
+                    row.srcLoc.warehouse_code !== row.tgtLoc.warehouse_code;
+                  const blockedForPersonnel = isPersonnel && isCrossWarehouseTransfer;
 
                   return (
                     <div
@@ -2261,6 +2020,10 @@ export default function StockWorkflow({
                           {row.isCancelled ? (
                             <span className="px-3 py-1.5 rounded-lg bg-slate-200 text-slate-600 text-xs font-bold">
                               Geri Alındı
+                            </span>
+                          ) : blockedForPersonnel ? (
+                            <span className="px-3 py-1.5 rounded-lg bg-amber-100 text-amber-900 border border-amber-200 text-xs font-bold">
+                              Sorumlu Yetkisi
                             </span>
                           ) : (
                             <button

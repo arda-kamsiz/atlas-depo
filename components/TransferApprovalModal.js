@@ -7,6 +7,8 @@ export default function TransferApprovalModal({
   notification,
   currentUserId,
   currentUserName,
+  currentUserRole,
+  currentUserWarehouse,
   onClose,
   onApproveTransfer,
   onRejectTransfer,
@@ -15,10 +17,12 @@ export default function TransferApprovalModal({
   const [errorMsg, setErrorMsg] = useState('');
   const [liveDecision, setLiveDecision] = useState(null); // null | 'APPROVED' | 'CANCELLED'
   const [liveDecidedBy, setLiveDecidedBy] = useState('');
+  const [checkingStatus, setCheckingStatus] = useState(false);
 
   const meta = notification?.metadata || {};
   const requestId = meta.request_id || notification?.reference_code || '';
   const items = Array.isArray(meta.items) ? meta.items : [];
+  const notifType = String(notification?.type || '').toUpperCase();
 
   useEffect(() => {
     setErrorMsg('');
@@ -26,31 +30,41 @@ export default function TransferApprovalModal({
     setLiveDecision(null);
     setLiveDecidedBy('');
 
+    if (!notification) return;
+
+    if (notifType === 'TRANSFER_CANCELLED' || meta.decision_status === 'CANCELLED') {
+      setLiveDecision('CANCELLED');
+      setLiveDecidedBy(meta.decided_by_name || meta.responder_name || notification.sender_name || '');
+    } else if (notifType === 'TRANSFER_APPROVED' || meta.decision_status === 'APPROVED') {
+      setLiveDecision('APPROVED');
+      setLiveDecidedBy(meta.decided_by_name || meta.responder_name || notification.sender_name || '');
+    }
+
     if (!requestId) return;
     let cancelled = false;
+    setCheckingStatus(true);
 
-    async function checkDecisionStatus() {
-      const { data } = await supabase
-        .from('notifications')
-        .select('type, sender_name, metadata')
-        .eq('reference_code', requestId)
-        .in('type', ['TRANSFER_APPROVED', 'TRANSFER_CANCELLED'])
-        .limit(1);
+    async function checkLiveRequestStatus() {
+      const { data: reqRow } = await supabase
+        .from('transfer_requests')
+        .select('status, decided_by_name')
+        .eq('request_id', requestId)
+        .maybeSingle();
 
-      if (!cancelled && Array.isArray(data) && data.length > 0) {
-        const row = data[0];
-        setLiveDecision(
-          row.type === 'TRANSFER_APPROVED' ? 'APPROVED' : 'CANCELLED'
-        );
-        setLiveDecidedBy(row.sender_name || row.metadata?.responder_name || 'Yetkili');
+      if (!cancelled) {
+        if (reqRow && reqRow.status && reqRow.status !== 'PENDING') {
+          setLiveDecision(reqRow.status);
+          setLiveDecidedBy(reqRow.decided_by_name || '');
+        }
+        setCheckingStatus(false);
       }
     }
 
-    checkDecisionStatus();
+    checkLiveRequestStatus();
     return () => {
       cancelled = true;
     };
-  }, [notification?.id, requestId]);
+  }, [notification?.id, requestId, notifType, meta.decision_status, meta.decided_by_name, meta.responder_name, notification?.sender_name]);
 
   if (!notification) return null;
 
@@ -60,8 +74,19 @@ export default function TransferApprovalModal({
       ? meta.decision_status
       : null);
 
+  const isTargetWarehousePersonnel =
+    String(currentUserRole || '').toLowerCase() === 'personel' &&
+    Boolean(meta.target_warehouse_code) &&
+    currentUserWarehouse === meta.target_warehouse_code;
+
+  const canActOnRequest =
+    !effectiveDecision &&
+    !checkingStatus &&
+    isTargetWarehousePersonnel &&
+    notifType === 'TRANSFER_APPROVAL_REQUEST';
+
   async function handleApproveClick() {
-    if (processing || effectiveDecision) return;
+    if (processing || !canActOnRequest) return;
     setProcessing(true);
     setErrorMsg('');
     try {
@@ -75,7 +100,7 @@ export default function TransferApprovalModal({
   }
 
   async function handleRejectClick() {
-    if (processing || effectiveDecision) return;
+    if (processing || !canActOnRequest) return;
     setProcessing(true);
     setErrorMsg('');
     try {
@@ -94,7 +119,7 @@ export default function TransferApprovalModal({
         <div className="px-5 py-4 bg-slate-900 text-white flex items-center justify-between gap-2">
           <div>
             <span className="inline-block px-2 py-0.5 text-[11px] font-bold bg-indigo-400 text-slate-950 rounded mb-1">
-              Depolar Arası Transfer Onayı
+              Depolar Arası Transfer Detayı
             </span>
             <h3 className="text-base font-bold">
               {notification.title || 'Ürün Transfer İsteği'}
@@ -120,8 +145,8 @@ export default function TransferApprovalModal({
               }`}
             >
               {effectiveDecision === 'APPROVED'
-                ? `Bu transfer isteği ${liveDecidedBy || currentUserName} tarafından onaylandı.`
-                : `Bu transfer isteği ${liveDecidedBy || currentUserName} tarafından iptal edildi.`}
+                ? `Bu transfer isteği ${liveDecidedBy || currentUserName || 'hedef depo personeli'} tarafından onaylandı.`
+                : `Bu transfer isteği ${liveDecidedBy || currentUserName || 'hedef depo personeli'} tarafından iptal edildi. Stoklarda herhangi bir değişiklik yapılmadı.`}
             </div>
           )}
 
@@ -133,7 +158,7 @@ export default function TransferApprovalModal({
               </span>
             </div>
             <div>
-              <span className="text-slate-500 block">Talep Zamanı</span>
+              <span className="text-slate-500 block">Talep / Bildirim Zamanı</span>
               <span className="font-bold text-slate-900">
                 {meta.formatted_date ||
                   (notification.created_at
@@ -153,6 +178,12 @@ export default function TransferApprovalModal({
                 {meta.target_warehouse_name || meta.target_warehouse_code || '-'}
               </span>
             </div>
+            {requestId && (
+              <div className="sm:col-span-2 pt-1 border-t border-slate-200">
+                <span className="text-slate-500 block">Talep Kodu</span>
+                <span className="font-mono font-bold text-slate-800">{requestId}</span>
+              </div>
+            )}
             {meta.note && (
               <div className="sm:col-span-2 pt-1.5 border-t border-slate-200">
                 <span className="text-slate-500 block">Transfer Notu</span>
@@ -218,7 +249,11 @@ export default function TransferApprovalModal({
             </div>
           )}
 
-          {!effectiveDecision ? (
+          {checkingStatus ? (
+            <div className="py-2 text-center text-xs text-slate-500">
+              Talep durumu kontrol ediliyor...
+            </div>
+          ) : canActOnRequest ? (
             <div className="grid grid-cols-2 gap-3 pt-3 border-t border-slate-200">
               <button
                 type="button"

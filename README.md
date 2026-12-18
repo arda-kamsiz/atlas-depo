@@ -1,36 +1,37 @@
-This is a [Next.js](https://nextjs.org) project bootstrapped with [`create-next-app`](https://github.com/vercel/next.js/tree/canary/packages/create-next-app).
+# Atlas Depo Takip — Mobil Depo ve Stok Takip Sistemi
 
-## Getting Started
+Pamukkale Üniversitesi Endüstri Mühendisliği Bölümü **CENG 409 – Sistem Analizi ve Tasarımı (2026–2027)** dönem projesi kapsamında geliştirilen, mobil ve masaüstü uyumlu depo ve stok yönetim uygulaması.
 
-First, run the development server:
+## Canlı Uygulama ve Depo
 
-```bash
-npm run dev
-# or
-yarn dev
-# or
-pnpm dev
-# or
-bun dev
-```
+- **Canlı Uygulama (Vercel):** https://atlas-depo.vercel.app/
+- **GitHub Deposu:** https://github.com/arda-kamsiz/atlas-depo
 
-Open [http://localhost:3000](http://localhost:3000) with your browser to see the result.
+## Kullanılan Teknolojiler
 
-You can start editing the page by modifying `app/page.js`. The page auto-updates as you edit the file.
+- **Ön Yüz:** Next.js (App Router), React, Tailwind CSS
+- **Veritabanı, Kimlik Doğrulama ve Canlı Bildirim:** Supabase (PostgreSQL, Auth, Realtime, Row Level Security)
+- **Sürüm Yönetimi ve Yayın:** GitHub, Vercel
 
-This project uses [`next/font`](https://nextjs.org/docs/app/building-your-application/optimizing/fonts) to automatically optimize and load [Geist](https://vercel.com/font), a new font family for Vercel.
+## Depo Yapısı ve Kullanıcı Rolleri
 
-## Learn More
+Sistem **Pamukkale (`DEPO-1`)**, **Merkezefendi (`DEPO-2`)** ve **Acıpayam (`DEPO-3`)** olmak üzere üç depo ve üç rol üzerinden çalışır:
 
-To learn more about Next.js, take a look at the following resources:
+- **Depo Personeli (`personel`):** Yalnızca atandığı depoda stok girişi, çıkışı, raf/depo transferi, sayım-düzeltme, stok sorgulama, son hareket görüntüleme/iptal ve tedarik siparişi talebi oluşturur.
+- **Depo Sorumlusu (`sorumlu`):** Tüm depoları yönetir; yetersiz stok bildirimlerini, tedarik siparişi onaylarını ve raporları (stok hareketleri, kritik stoklar, sayım farkları, kullanıcı geçmişi) inceler.
+- **Sistem Yöneticisi (`yonetici`):** Depo sorumlusu yetkilerine ek olarak personel ekleme/çıkarma ve Code-128 barkod etiketi üretme işlemlerini yürütür.
 
-- [Next.js Documentation](https://nextjs.org/docs) - learn about Next.js features and API.
-- [Learn Next.js](https://nextjs.org/learn) - an interactive Next.js tutorial.
+## Temel Özellikler
 
-You can check out [the Next.js GitHub repository](https://github.com/vercel/next.js) - your feedback and contributions are welcome!
+- **Atomik ve Idempotent Stok Hareketleri:** `execute_stock_movement` PostgreSQL RPC fonksiyonu ve `idempotency_key` ile mükerrer stok kaydı önleme
+- **Depolar Arası Transfer Onayı:** Personelin farklı depoya başlattığı transferlerde hedef depo personeline bildirim ve Onayla/İptal Et akışı (sorumlu/yöneticiye gönderilmez)
+- **Yetersiz Stok ve Tedarik Bildirimi:** Mevcut stoktan fazla çıkış denemesinde işlem engeli, sorumluya uyarı ve tedarik siparişine aktarma; "Stok Güncellendi" bildiriminin yalnızca tedarik siparişi tamamlandığında iletilmesi
+- **Barkod Desteği:** Ürün arama, benzer ürün önerisi, kamera ile barkod okutma ve Code-128 etiket üretimi
+- **Periyodik Sayım Hatırlatması:** Her ayın 15'i ve son günü kullanıcı girişinde otomatik tek seferlik hatırlatma ve doğrudan Sayım - Düzeltme ekranına yönlendirme
 
-## Deploy on Vercel
+## Yerel Kurulum ve Çalıştırma
 
-The easiest way to deploy your Next.js app is to use the [Vercel Platform](https://vercel.com/new?utm_medium=default-template&filter=next.js&utm_source=create-next-app&utm_campaign=create-next-app-readme) from the creators of Next.js.
-
-Check out our [Next.js deployment documentation](https://nextjs.org/docs/app/building-your-application/deploying) for more details.
+1. Depoyu klonlayın ve proje klasörüne girin:
+   ```bash
+   git clone [https://github.com/arda-kamsiz/atlas-depo.git](https://github.com/arda-kamsiz/atlas-depo.git)
+   cd atlas-depo

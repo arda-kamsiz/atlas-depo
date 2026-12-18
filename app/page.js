@@ -2,11 +2,7 @@
 
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { supabase } from '@/lib/supabase';
-import {
-  checkAndTriggerStockCountReminder,
-  notifyTransferDecisionResult,
-  notifyWatchersOnStockReplenished,
-} from '@/lib/notifications';
+import { checkAndTriggerStockCountReminder } from '@/lib/notifications';
 import StockWorkflow from '@/components/StockWorkflow';
 import ReportsDashboard from '@/components/ReportsDashboard';
 import OrderWorkflow from '@/components/OrderWorkflow';
@@ -238,81 +234,43 @@ export default function AtlasDepoApp() {
     );
   }
 
-  // Hedef depo personeli "Onayla" bastığında transferi atomik uygula ve talep eden personele bildirim gönder
+  // Atomik decide_transfer_request RPC üzerinden transfer onayı
   async function handleApproveTransferRequest(notif) {
     const meta = notif?.metadata || {};
-    const requestId = meta.request_id || notif?.reference_code || `TRF-${notif.id}`;
-    const batchKey = meta.batch_idempotency_key || requestId;
-    const items = Array.isArray(meta.items) ? meta.items : [];
-    const responderId = session?.user?.id || null;
-    const responderName = profile?.full_name || session?.user?.email || 'Personel';
-
-    if (items.length === 0) {
-      throw new Error('Transfer kalemleri bulunamadı.');
+    const requestId = meta.request_id || notif?.reference_code || '';
+    if (!requestId) {
+      throw new Error('Transfer talep kodu bulunamadı.');
     }
 
-    for (const item of items) {
-      const qty = Number(item.quantity);
-      const srcLocId = Number(item.sourceLocationId);
-      const tgtLocId = Number(item.targetLocationId);
-      const itemIdempotencyKey = `${batchKey}:${item.productId}:${srcLocId}:${tgtLocId}`;
-
-      const transferNote = meta.note
-        ? `${meta.note} • [Onaylayan: ${responderName}]`
-        : `[Depolar Arası Transfer Onayı • Onaylayan: ${responderName}]`;
-
-      const { data: rpcResult, error: rpcErr } = await supabase.rpc(
-        'execute_stock_movement',
-        {
-          p_idempotency_key: itemIdempotencyKey,
-          p_tx_type: 'TRANSFER',
-          p_product_id: Number(item.productId),
-          p_source_location_id: srcLocId,
-          p_target_location_id: tgtLocId,
-          p_quantity: qty,
-          p_note: transferNote,
-          p_performed_by: meta.requester_id || responderId,
-          p_performer_email: meta.requester_email || session?.user?.email || null,
-          p_performer_role: meta.requester_role || 'personel',
-        }
-      );
-
-      if (rpcErr) throw rpcErr;
-
-      if (rpcResult?.status !== 'duplicate' && qty > 0) {
-        const newTgtQty = Number(rpcResult?.new_tgt_qty ?? qty);
-        await notifyWatchersOnStockReplenished({
-          productId: Number(item.productId),
-          productSku: item.productSku,
-          productName: item.productName,
-          unit: item.unit || 'Adet',
-          warehouseCode: meta.target_warehouse_code,
-          warehouseName:
-            meta.target_warehouse_name ||
-            WAREHOUSE_NAMES[meta.target_warehouse_code] ||
-            meta.target_warehouse_code,
-          newStockQty: newTgtQty,
-          updatedById: responderId,
-          updatedByName: responderName,
-        });
+    const { data: rpcRes, error: rpcErr } = await supabase.rpc(
+      'decide_transfer_request',
+      {
+        p_request_id: requestId,
+        p_decision: 'APPROVED',
       }
-    }
+    );
 
-    await notifyTransferDecisionResult({
-      decision: 'APPROVED',
-      requestId,
-      requesterId: meta.requester_id || notif.sender_id,
-      requesterName: meta.requester_name || notif.sender_name,
-      sourceWarehouseCode: meta.source_warehouse_code,
-      sourceWarehouseName: meta.source_warehouse_name,
-      targetWarehouseCode: meta.target_warehouse_code,
-      targetWarehouseName: meta.target_warehouse_name,
-      responderId,
-      responderName,
-      items,
-    });
+    if (rpcErr) throw rpcErr;
+
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new Event('atlas-notifications-updated'));
+    }
 
     await loadAllData(session?.user?.id);
+
+    if (rpcRes?.status === 'already_decided') {
+      const label =
+        rpcRes.decision === 'APPROVED' ? 'onaylandı' : 'iptal edildi';
+      setTransitionNotice({
+        id: Date.now(),
+        title: 'Talep Zaten Sonuçlandırılmış',
+        message: `Bu transfer isteği daha önce ${
+          rpcRes.decided_by_name || 'başka bir personel'
+        } tarafından ${label}.`,
+      });
+      return;
+    }
+
     setTransitionNotice({
       id: Date.now(),
       title: 'Transfer Onaylandı',
@@ -322,27 +280,40 @@ export default function AtlasDepoApp() {
     });
   }
 
-  // Hedef depo personeli "İptal Et" bastığında stoğa dokunmadan talep eden personele bildirim gönder
+  // Atomik decide_transfer_request RPC üzerinden transfer iptali
   async function handleRejectTransferRequest(notif) {
     const meta = notif?.metadata || {};
-    const requestId = meta.request_id || notif?.reference_code || `TRF-${notif.id}`;
-    const items = Array.isArray(meta.items) ? meta.items : [];
-    const responderId = session?.user?.id || null;
-    const responderName = profile?.full_name || session?.user?.email || 'Personel';
+    const requestId = meta.request_id || notif?.reference_code || '';
+    if (!requestId) {
+      throw new Error('Transfer talep kodu bulunamadı.');
+    }
 
-    await notifyTransferDecisionResult({
-      decision: 'CANCELLED',
-      requestId,
-      requesterId: meta.requester_id || notif.sender_id,
-      requesterName: meta.requester_name || notif.sender_name,
-      sourceWarehouseCode: meta.source_warehouse_code,
-      sourceWarehouseName: meta.source_warehouse_name,
-      targetWarehouseCode: meta.target_warehouse_code,
-      targetWarehouseName: meta.target_warehouse_name,
-      responderId,
-      responderName,
-      items,
-    });
+    const { data: rpcRes, error: rpcErr } = await supabase.rpc(
+      'decide_transfer_request',
+      {
+        p_request_id: requestId,
+        p_decision: 'CANCELLED',
+      }
+    );
+
+    if (rpcErr) throw rpcErr;
+
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new Event('atlas-notifications-updated'));
+    }
+
+    if (rpcRes?.status === 'already_decided') {
+      const label =
+        rpcRes.decision === 'APPROVED' ? 'onaylandı' : 'iptal edildi';
+      setTransitionNotice({
+        id: Date.now(),
+        title: 'Talep Zaten Sonuçlandırılmış',
+        message: `Bu transfer isteği daha önce ${
+          rpcRes.decided_by_name || 'başka bir personel'
+        } tarafından ${label}.`,
+      });
+      return;
+    }
 
     setTransitionNotice({
       id: Date.now(),
@@ -531,6 +502,8 @@ export default function AtlasDepoApp() {
         notification={selectedTransferRequest}
         currentUserId={session?.user?.id}
         currentUserName={profile?.full_name || session?.user?.email || 'Personel'}
+        currentUserRole={profile?.role}
+        currentUserWarehouse={profile?.assigned_warehouse}
         onClose={() => setSelectedTransferRequest(null)}
         onApproveTransfer={handleApproveTransferRequest}
         onRejectTransfer={handleRejectTransferRequest}
@@ -587,7 +560,9 @@ export default function AtlasDepoApp() {
                 if (
                   notifType === 'TRANSFER_APPROVAL_REQUEST' ||
                   refType === 'TRANSFER_REQUEST' ||
-                  metaEvent === 'TRANSFER_APPROVAL_REQUEST'
+                  metaEvent === 'TRANSFER_APPROVAL_REQUEST' ||
+                  notifType === 'TRANSFER_CANCELLED' ||
+                  metaEvent === 'TRANSFER_CANCELLED'
                 ) {
                   setSelectedTransferRequest(notif);
                   return;
@@ -595,8 +570,7 @@ export default function AtlasDepoApp() {
 
                 if (
                   notifType === 'TRANSFER_APPROVED' ||
-                  notifType === 'TRANSFER_CANCELLED' ||
-                  refType === 'TRANSFER_DECISION'
+                  metaEvent === 'TRANSFER_APPROVED'
                 ) {
                   setStockStartOperation({ op: 'SON_HAREKETLER', _ts: Date.now() });
                   navigateToView(
