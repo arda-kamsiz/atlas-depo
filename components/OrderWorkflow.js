@@ -1,6 +1,6 @@
 'use client';
 
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { supabase } from '@/lib/supabase';
 import BarcodeScannerModal from '@/components/BarcodeScannerModal';
 import SimilarProductsBox from '@/components/SimilarProductsBox';
@@ -71,6 +71,15 @@ function stripShelfTagFromNote(noteText) {
     .replace(/\s*•?\s*Raflar:\s*[^•\n]+/gi, '')
     .trim();
 }
+
+// Kapanmış siparişler. Son ikisi eski sürümün durumlarıdır: stokları işlenmiş sayılır,
+// yeniden "Tamamlandı" işaretlenirse stok ikinci kez işlenirdi.
+const CLOSED_ORDER_STATUSES = new Set([
+  'Tamamlandı',
+  'İptal Edildi',
+  'Depoya Teslim Alındı',
+  'Teslim Edildi',
+]);
 
 export default function OrderWorkflow({
   session,
@@ -157,6 +166,14 @@ export default function OrderWorkflow({
   const [submitting, setSubmitting] = useState(false);
   const [updatingOrderId, setUpdatingOrderId] = useState(null);
   const [feedback, setFeedback] = useState(null);
+  const feedbackRef = useRef(null);
+
+  // Hata/başarı mesajı sayfanın üstünde kaldığında kullanıcı görmüyordu; mesaja kaydır
+  useEffect(() => {
+    if (feedback) {
+      feedbackRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    }
+  }, [feedback]);
 
   const activeWarehouseCode =
     isPersonnel && assignedWarehouse ? assignedWarehouse : selectedWarehouse;
@@ -1507,6 +1524,8 @@ export default function OrderWorkflow({
 
           {feedback && (
             <div
+              ref={feedbackRef}
+              role="status"
               className={`p-3.5 rounded-xl border text-xs sm:text-sm font-medium ${
                 feedback.type === 'success'
                   ? 'bg-emerald-50 border-emerald-300 text-emerald-800'
@@ -1602,7 +1621,7 @@ export default function OrderWorkflow({
 
                     {cleanNote && <div className="text-xs text-slate-500">Not: {cleanNote}</div>}
 
-                    {ord.status !== 'Tamamlandı' && ord.status !== 'İptal Edildi' && (
+                    {!CLOSED_ORDER_STATUSES.has(ord.status) && (
                       <div className="flex flex-wrap items-center justify-end gap-2 pt-1">
                         {ord.status === 'Sorumlu Onayı Bekliyor' && isSupervisor && (
                           <button
@@ -1984,6 +2003,8 @@ export default function OrderWorkflow({
 
           {feedback && (
             <div
+              ref={feedbackRef}
+              role="status"
               className={`p-4 rounded-xl border text-sm font-medium ${
                 feedback.type === 'success'
                   ? 'bg-emerald-50 border-emerald-300 text-emerald-800'

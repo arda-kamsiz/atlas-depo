@@ -157,6 +157,14 @@ export default function StockWorkflow({
 
   const [submitting, setSubmitting] = useState(false);
   const [feedback, setFeedback] = useState(null);
+  const feedbackRef = useRef(null);
+
+  // Hata/başarı mesajı sayfanın üstünde kaldığında kullanıcı görmüyordu; mesaja kaydır
+  useEffect(() => {
+    if (feedback) {
+      feedbackRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    }
+  }, [feedback]);
 
   const commitLockRef = useRef(false);
   const failedBatchRef = useRef(null); // sonucu doğrulanamayan son işlem: { key, signature }
@@ -1916,6 +1924,8 @@ export default function StockWorkflow({
 
       {feedback && (
         <div
+          ref={feedbackRef}
+          role="status"
           className={`p-4 rounded-xl border text-sm font-medium ${
             feedback.type === 'success'
               ? 'bg-emerald-50 border-emerald-300 text-emerald-800'
