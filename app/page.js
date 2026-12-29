@@ -110,8 +110,12 @@ export default function AtlasDepoApp() {
     return () => subscription.unsubscribe();
   }, []);
 
+  // Yalnızca kullanıcı değişince çalışır. Supabase sekmeye dönüldüğünde yeni bir session
+  // nesnesi yayınlar; buna bağlansaydı yarım kalan işlem silinip ana menüye dönülürdü.
+  const sessionUserId = session?.user?.id || null;
+
   useEffect(() => {
-    if (session?.user) {
+    if (sessionUserId) {
       setActiveView('MENU');
       setStockStartOperation(null);
       setOrderStartTab('MENU');
@@ -121,7 +125,7 @@ export default function AtlasDepoApp() {
       setTransitionNotice(null);
       setStockCountBanner(null);
       scrollToTopSmooth();
-      loadAllData(session.user.id);
+      loadAllData(sessionUserId);
     } else {
       setProfile(null);
       setProfiles([]);
@@ -138,7 +142,7 @@ export default function AtlasDepoApp() {
       setTransitionNotice(null);
       setStockCountBanner(null);
     }
-  }, [session, scrollToTopSmooth]);
+  }, [sessionUserId, scrollToTopSmooth]);
 
   useEffect(() => {
     if (!profile?.id) return;
@@ -216,6 +220,10 @@ export default function AtlasDepoApp() {
   }
 
   async function handleLogout() {
+    // Ortak cihazda önceki kullanıcının bilgileri giriş formunda kalmasın
+    setEmail('');
+    setPassword('');
+    setLoginError('');
     await supabase.auth.signOut();
   }
 
@@ -263,6 +271,7 @@ export default function AtlasDepoApp() {
         rpcRes.decision === 'APPROVED' ? 'onaylandı' : 'iptal edildi';
       setTransitionNotice({
         id: Date.now(),
+        badge: 'Bilgi',
         title: 'Talep Zaten Sonuçlandırılmış',
         message: `Bu transfer isteği daha önce ${
           rpcRes.decided_by_name || 'başka bir personel'
@@ -273,6 +282,7 @@ export default function AtlasDepoApp() {
 
     setTransitionNotice({
       id: Date.now(),
+      badge: 'Transfer Onaylandı',
       title: 'Transfer Onaylandı',
       message: `${meta.source_warehouse_name || ''} → ${
         meta.target_warehouse_name || ''
@@ -307,6 +317,7 @@ export default function AtlasDepoApp() {
         rpcRes.decision === 'APPROVED' ? 'onaylandı' : 'iptal edildi';
       setTransitionNotice({
         id: Date.now(),
+        badge: 'Bilgi',
         title: 'Talep Zaten Sonuçlandırılmış',
         message: `Bu transfer isteği daha önce ${
           rpcRes.decided_by_name || 'başka bir personel'
@@ -317,6 +328,7 @@ export default function AtlasDepoApp() {
 
     setTransitionNotice({
       id: Date.now(),
+      badge: 'Transfer İptal Edildi',
       title: 'Transfer İptal Edildi',
       message: `Transfer isteği iptal edildi ve talep eden personele bilgi verildi.`,
     });
@@ -694,7 +706,7 @@ export default function AtlasDepoApp() {
           >
             <div className="flex items-center gap-2.5 text-xs sm:text-sm">
               <span className="px-2 py-0.5 text-[11px] font-extrabold uppercase bg-emerald-400 text-slate-950 rounded">
-                Yeni Sayfa Açıldı
+                {transitionNotice.badge || 'Yeni Sayfa Açıldı'}
               </span>
               <span className="font-semibold">{transitionNotice.message}</span>
             </div>

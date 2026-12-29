@@ -36,7 +36,7 @@ body {
   }
   100% {
     opacity: 1;
-    transform: translateY(0);
+    transform: none;
   }
 }
 
@@ -47,14 +47,16 @@ body {
   }
   100% {
     opacity: 1;
-    transform: translateY(0);
+    transform: none;
   }
 }
 
+/* Animasyon bitince transform kalmamalı: kalırsa içindeki "fixed" pencereler
+   ekrana göre değil sayfaya göre konumlanır ve uzun listelerde görünmez. */
 .page-enter {
-  animation: pageEnterSlideUp 0.28s cubic-bezier(0.16, 1, 0.3, 1) both;
+  animation: pageEnterSlideUp 0.28s cubic-bezier(0.16, 1, 0.3, 1) backwards;
 }
 
 .transition-banner-enter {
-  animation: bannerDropIn 0.25s cubic-bezier(0.16, 1, 0.3, 1) both;
+  animation: bannerDropIn 0.25s cubic-bezier(0.16, 1, 0.3, 1) backwards;
 }
