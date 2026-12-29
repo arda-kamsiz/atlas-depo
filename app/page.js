@@ -427,14 +427,14 @@ export default function AtlasDepoApp() {
           </form>
 
           <div className="mt-6 pt-5 border-t border-slate-200 space-y-2">
-            <p className="text-xs font-medium text-slate-500">Hızlı Test Hesabı Doldur:</p>
+            <p className="text-xs font-medium text-slate-500">Test Hesabı Seç (şifre ayrıca iletilir):</p>
 
             <div className="grid grid-cols-2 gap-2">
               <button
                 type="button"
                 onClick={() => {
                   setEmail('yonetici@atlasdepo.com');
-                  setPassword('Atlas123!');
+                  setPassword('');
                 }}
                 className="text-xs py-2 px-2.5 rounded-lg border border-indigo-300 bg-indigo-50 hover:bg-indigo-100 text-indigo-900 font-bold"
               >
@@ -445,7 +445,7 @@ export default function AtlasDepoApp() {
                 type="button"
                 onClick={() => {
                   setEmail('sorumlu@atlasdepo.com');
-                  setPassword('Atlas123!');
+                  setPassword('');
                 }}
                 className="text-xs py-2 px-2.5 rounded-lg border border-amber-300 bg-amber-50 hover:bg-amber-100 text-amber-900 font-bold"
               >
@@ -458,7 +458,7 @@ export default function AtlasDepoApp() {
                 type="button"
                 onClick={() => {
                   setEmail('personel1@atlasdepo.com');
-                  setPassword('Atlas123!');
+                  setPassword('');
                 }}
                 className="text-xs py-2 px-2 rounded-lg border border-slate-300 hover:bg-slate-50 text-slate-700 font-semibold"
               >
@@ -468,7 +468,7 @@ export default function AtlasDepoApp() {
                 type="button"
                 onClick={() => {
                   setEmail('personel2@atlasdepo.com');
-                  setPassword('Atlas123!');
+                  setPassword('');
                 }}
                 className="text-xs py-2 px-2 rounded-lg border border-slate-300 hover:bg-slate-50 text-slate-700 font-semibold"
               >
@@ -478,7 +478,7 @@ export default function AtlasDepoApp() {
                 type="button"
                 onClick={() => {
                   setEmail('personel3@atlasdepo.com');
-                  setPassword('Atlas123!');
+                  setPassword('');
                 }}
                 className="text-xs py-2 px-2 rounded-lg border border-slate-300 hover:bg-slate-50 text-slate-700 font-semibold"
               >
@@ -970,6 +970,7 @@ export default function AtlasDepoApp() {
               products={products}
               stocks={scopedStocks}
               transactions={scopedTransactions}
+              profiles={profiles}
               dataLoading={dataLoading}
               initialOperation={stockStartOperation}
               onReloadData={() => loadAllData(session.user.id)}

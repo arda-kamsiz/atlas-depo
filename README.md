@@ -2,36 +2,65 @@
 
 Pamukkale Üniversitesi Endüstri Mühendisliği Bölümü **CENG 409 – Sistem Analizi ve Tasarımı (2026–2027)** dönem projesi kapsamında geliştirilen, mobil ve masaüstü uyumlu depo ve stok yönetim uygulaması.
 
-## Canlı Uygulama ve Depo
+## Bağlantılar
 
-- **Canlı Uygulama (Vercel):** https://atlas-depo.vercel.app/
-- **GitHub Deposu:** https://github.com/arda-kamsiz/atlas-depo
+- **Canlı uygulama (Vercel):** https://atlas-depo.vercel.app
+- **GitHub deposu:** https://github.com/arda-kamsiz/atlas-depo
+
+## Test Hesapları
+
+| Rol | E-posta | Yetki |
+| --- | --- | --- |
+| Sistem Yöneticisi | `yonetici@atlasdepo.com` | Tüm depolar, raporlar, personel ve barkod modülü |
+| Depo Sorumlusu | `sorumlu@atlasdepo.com` | Tüm depolar, raporlar, sipariş onayı |
+| Pamukkale Personeli | `personel1@atlasdepo.com` | Yalnızca DEPO-1 |
+| Merkezefendi Personeli | `personel2@atlasdepo.com` | Yalnızca DEPO-2 |
+| Acıpayam Personeli | `personel3@atlasdepo.com` | Yalnızca DEPO-3 |
+
+Şifreler güvenlik nedeniyle bu depoda tutulmaz; öğretim elemanına ayrıca iletilir. Hesaplar ve veriler sentetiktir.
 
 ## Kullanılan Teknolojiler
 
-- **Ön Yüz:** Next.js (App Router), React, Tailwind CSS
-- **Veritabanı, Kimlik Doğrulama ve Canlı Bildirim:** Supabase (PostgreSQL, Auth, Realtime, Row Level Security)
-- **Sürüm Yönetimi ve Yayın:** GitHub, Vercel
-
-## Depo Yapısı ve Kullanıcı Rolleri
-
-Sistem **Pamukkale (`DEPO-1`)**, **Merkezefendi (`DEPO-2`)** ve **Acıpayam (`DEPO-3`)** olmak üzere üç depo ve üç rol üzerinden çalışır:
-
-- **Depo Personeli (`personel`):** Yalnızca atandığı depoda stok girişi, çıkışı, raf/depo transferi, sayım-düzeltme, stok sorgulama, son hareket görüntüleme/iptal ve tedarik siparişi talebi oluşturur.
-- **Depo Sorumlusu (`sorumlu`):** Tüm depoları yönetir; yetersiz stok bildirimlerini, tedarik siparişi onaylarını ve raporları (stok hareketleri, kritik stoklar, sayım farkları, kullanıcı geçmişi) inceler.
-- **Sistem Yöneticisi (`yonetici`):** Depo sorumlusu yetkilerine ek olarak personel ekleme/çıkarma ve Code-128 barkod etiketi üretme işlemlerini yürütür.
+- **Ön yüz:** Next.js (App Router), React, Tailwind CSS
+- **Veritabanı ve kimlik doğrulama:** Supabase (PostgreSQL, Auth, Realtime, Row Level Security)
+- **Barkod:** barcode-detector, html5-qrcode, JsBarcode (Code-128)
+- **Sürüm yönetimi ve yayın:** GitHub, Vercel
 
 ## Temel Özellikler
 
-- **Atomik ve Idempotent Stok Hareketleri:** `execute_stock_movement` PostgreSQL RPC fonksiyonu ve `idempotency_key` ile mükerrer stok kaydı önleme
-- **Depolar Arası Transfer Onayı:** Personelin farklı depoya başlattığı transferlerde hedef depo personeline bildirim ve Onayla/İptal Et akışı (sorumlu/yöneticiye gönderilmez)
-- **Yetersiz Stok ve Tedarik Bildirimi:** Mevcut stoktan fazla çıkış denemesinde işlem engeli, sorumluya uyarı ve tedarik siparişine aktarma; "Stok Güncellendi" bildiriminin yalnızca tedarik siparişi tamamlandığında iletilmesi
-- **Barkod Desteği:** Ürün arama, benzer ürün önerisi, kamera ile barkod okutma ve Code-128 etiket üretimi
-- **Periyodik Sayım Hatırlatması:** Her ayın 15'i ve son günü kullanıcı girişinde otomatik tek seferlik hatırlatma ve doğrudan Sayım - Düzeltme ekranına yönlendirme
+- Tekli/çoklu ürünle stok girişi, çıkışı, raf ve depo transferi, sayım-düzeltme
+- `execute_stock_movement` RPC fonksiyonu ve `idempotency_key` ile mükerrer kayıt önleme
+- Personelin başlattığı depolar arası transferde hedef depo personeli onayı
+- Yetersiz stokta işlem engeli, sorumluya bildirim ve tedarik siparişine aktarma
+- Hareket iptali, kritik stok, sayım farkı ve kullanıcı bazlı işlem raporları
+- Her ayın 15'i ve son günü sayım hatırlatması
 
 ## Yerel Kurulum ve Çalıştırma
 
-1. Depoyu klonlayın ve proje klasörüne girin:
+Gereksinim: Node.js 20.9 veya üzeri ve bir Supabase projesi.
+
+1. Depoyu klonlayın ve bağımlılıkları kurun:
+
    ```bash
-   git clone [https://github.com/arda-kamsiz/atlas-depo.git](https://github.com/arda-kamsiz/atlas-depo.git)
+   git clone https://github.com/arda-kamsiz/atlas-depo.git
    cd atlas-depo
+   npm install
+   ```
+
+2. Proje kökünde `.env.local` dosyası oluşturun:
+
+   ```bash
+   NEXT_PUBLIC_SUPABASE_URL=https://PROJE-ADI.supabase.co
+   NEXT_PUBLIC_SUPABASE_ANON_KEY=YAYINLANABILIR-ANAHTAR
+   ```
+
+3. Uygulamayı başlatın ve http://localhost:3000 adresini açın:
+
+   ```bash
+   npm run dev
+   ```
+
+## Güvenlik
+
+- İstemcide yalnızca yayınlanabilir Supabase anahtarı kullanılır; `service_role` anahtarı kodda ve depoda bulunmaz.
+- `.env*` dosyaları `.gitignore` kapsamındadır.

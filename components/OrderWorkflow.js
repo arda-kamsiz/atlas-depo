@@ -866,20 +866,36 @@ export default function OrderWorkflow({
               .eq('location_id', targetLoc.id)
               .maybeSingle();
 
-            const prevQty = Number(curRow?.quantity ?? 0);
-            const newQty = isInbound ? prevQty + qty : Math.max(0, prevQty - qty);
+            if (qty <= 0) continue;
 
-            if (curRow) {
+            const prevQty = Number(curRow?.quantity ?? 0);
+            const newQty = isInbound ? prevQty + qty : prevQty - qty;
+
+            // Stok doğrudan yazılmaz: atomik RPC hem bakiyeyi günceller hem hareket kaydı açar.
+            const { error: moveErr } = await supabase.rpc('execute_stock_movement', {
+              p_idempotency_key: `ORDER:${order.id}:${it.id ?? it.product_id}:${targetLoc.id}`,
+              p_tx_type: isInbound ? 'GIRIS' : 'CIKIS',
+              p_product_id: it.product_id,
+              p_source_location_id: isInbound ? null : targetLoc.id,
+              p_target_location_id: isInbound ? targetLoc.id : null,
+              p_quantity: qty,
+              p_note: `Sipariş: ${order.order_code}`,
+              p_performed_by: currentUserId,
+              p_performer_email: session?.user?.email || null,
+              p_performer_role: profile?.role || null,
+            });
+
+            const alreadyProcessed =
+              moveErr?.code === '23505' &&
+              /idempotency/i.test(`${moveErr?.message} ${moveErr?.details}`);
+
+            if (moveErr && !alreadyProcessed) {
+              // Stok işlenemediyse sipariş "Tamamlandı" kalmasın
               await supabase
-                .from('stocks')
-                .update({ quantity: newQty })
-                .eq('id', curRow.id);
-            } else if (isInbound) {
-              await supabase.from('stocks').insert({
-                product_id: it.product_id,
-                location_id: targetLoc.id,
-                quantity: newQty,
-              });
+                .from('orders')
+                .update({ status: order.status })
+                .eq('id', order.id);
+              throw moveErr;
             }
 
             if (isInbound && qty > 0) {

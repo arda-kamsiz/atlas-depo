@@ -47,12 +47,38 @@ function generateBatchKey() {
   return `op-${Date.now()}-${Math.random().toString(36).slice(2, 11)}`;
 }
 
+// Aynı liste tekrar gönderildiğinde aynı işlem anahtarını kullanabilmek için liste imzası
+function buildBatchSignature(operation, warehouseCode, items) {
+  return JSON.stringify([
+    operation,
+    warehouseCode,
+    items.map((i) => [
+      i.productId,
+      Number(i.quantity),
+      String(i.sourceLocationId || ''),
+      String(i.targetLocationId || ''),
+    ]),
+  ]);
+}
+
+// Kayıt daha önce işlenmişse (UNIQUE idempotency_key) hata sayılmaz
+function isDuplicateError(error) {
+  return error?.code === '23505' && /idempotency/i.test(`${error?.message} ${error?.details}`);
+}
+
+function isNetworkError(error) {
+  return /failed to fetch|networkerror|load failed|network request failed|timeout/i.test(
+    error?.message || ''
+  );
+}
+
 export default function StockWorkflow({
   session,
   profile,
   locations = [],
   products = [],
   stocks = [],
+  profiles = [],
   transactions = [],
   dataLoading = false,
   initialOperation = null,
@@ -133,6 +159,7 @@ export default function StockWorkflow({
   const [feedback, setFeedback] = useState(null);
 
   const commitLockRef = useRef(false);
+  const failedBatchRef = useRef(null); // sonucu doğrulanamayan son işlem: { key, signature }
   const revertLockRef = useRef(false);
 
   const activeWarehouseCode =
@@ -142,6 +169,10 @@ export default function StockWorkflow({
 
   const productMap = useMemo(() => new Map(products.map((p) => [p.id, p])), [products]);
   const locationMap = useMemo(() => new Map(locations.map((l) => [l.id, l])), [locations]);
+  const performerNameById = useMemo(
+    () => new Map(profiles.map((p) => [p.id, p.full_name || p.email])),
+    [profiles]
+  );
 
   const activeWarehouseLocations = useMemo(() => {
     return locations
@@ -634,7 +665,7 @@ export default function StockWorkflow({
               }
             );
 
-            if (reqErr) throw reqErr;
+            if (reqErr && !isDuplicateError(reqErr)) throw reqErr;
           }
 
           // Aynı listede kendi deposu içi raf transferi de varsa onları hemen uygula
@@ -659,8 +690,10 @@ export default function StockWorkflow({
                 p_performer_role: profile?.role || null,
               }
             );
-            if (rpcErr) throw rpcErr;
+            if (rpcErr && !isDuplicateError(rpcErr)) throw rpcErr;
           }
+
+          failedBatchRef.current = null;
 
           if (typeof window !== 'undefined') {
             window.dispatchEvent(new Event('atlas-notifications-updated'));
@@ -723,8 +756,10 @@ export default function StockWorkflow({
           }
         );
 
-        if (rpcErr) throw rpcErr;
+        if (rpcErr && !isDuplicateError(rpcErr)) throw rpcErr;
       }
+
+      failedBatchRef.current = null;
 
       const opLabel =
         OPERATIONS.find((o) => o.id === opType)?.label || 'Stok İşlemi';
@@ -744,10 +779,20 @@ export default function StockWorkflow({
         message: `${activeWarehouseObj?.name || activeWarehouseCode} için ${itemsToProcess.length} kalem ürünün "${opLabel}" işlemi başarıyla kaydedildi ve stoklar güncellendi.`,
       });
     } catch (err) {
+      failedBatchRef.current = {
+        key: batchKey,
+        signature: buildBatchSignature(
+          opType,
+          summaryPayload?.warehouseCode || activeWarehouseCode,
+          itemsToProcess
+        ),
+      };
       setConfirmSummaryModal(null);
       setFeedback({
         type: 'error',
-        text: `Stok işlemi sırasında hata oluştu: ${err?.message || 'Bilinmeyen hata'}`,
+        text: isNetworkError(err)
+          ? 'Bağlantı kesildi; işlemin sonucu doğrulanamadı. Listeyi değiştirmeden tekrar kaydedin, aynı işlem anahtarı kullanılacağı için mükerrer kayıt oluşmaz.'
+          : `Stok işlemi sırasında hata oluştu: ${err?.message || 'Bilinmeyen hata'}`,
       });
     } finally {
       commitLockRef.current = false;
@@ -806,8 +851,12 @@ export default function StockWorkflow({
   }
 
   function openSummaryConfirmationForItems(itemsList) {
+    const signature = buildBatchSignature(activeOperation, activeWarehouseCode, itemsList);
+    const retryKey =
+      failedBatchRef.current?.signature === signature ? failedBatchRef.current.key : null;
+
     setConfirmSummaryModal({
-      batchIdempotencyKey: generateBatchKey(),
+      batchIdempotencyKey: retryKey || generateBatchKey(),
       operation: activeOperation,
       warehouseCode: activeWarehouseCode,
       warehouseName: activeWarehouseObj?.name || activeWarehouseCode,
@@ -980,6 +1029,7 @@ export default function StockWorkflow({
   }
 
   function handleCancelSummaryOperation() {
+    failedBatchRef.current = null;
     setConfirmSummaryModal(null);
     setSelectedItems([]);
     setScanAlert(null);
@@ -2006,6 +2056,16 @@ export default function StockWorkflow({
                           {row.created_at && (
                             <span className="text-slate-400">
                               {new Date(row.created_at).toLocaleString('tr-TR')}
+                            </span>
+                          )}
+                          {performerNameById.get(row.performed_by || row.created_by || row.user_id) && (
+                            <span>
+                              İşlemi yapan:{' '}
+                              <strong>
+                                {performerNameById.get(
+                                  row.performed_by || row.created_by || row.user_id
+                                )}
+                              </strong>
                             </span>
                           )}
                         </div>

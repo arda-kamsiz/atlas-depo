@@ -19,10 +19,11 @@ const TX_LABELS = {
   CIKIS: { label: 'Stok Çıkışı', badge: 'bg-red-100 text-red-800' },
   TRANSFER: { label: 'Transfer', badge: 'bg-blue-100 text-blue-800' },
   SAYIM: { label: 'Sayım - Düzeltme', badge: 'bg-amber-100 text-amber-800' },
+  IPTAL: { label: 'İptal Kaydı', badge: 'bg-slate-200 text-slate-800' },
 };
 
 function getTxType(tx) {
-  return String(tx?.transaction_type || tx?.type || '').toUpperCase();
+  return String(tx?.tx_type || tx?.transaction_type || tx?.type || '').toUpperCase();
 }
 
 function getTxUserId(tx) {
@@ -182,6 +183,7 @@ export default function ReportsDashboard({
           CIKIS: 0,
           TRANSFER: 0,
           SAYIM: 0,
+          IPTAL: 0,
         };
         userTxs.forEach((tx) => {
           const t = getTxType(tx);
@@ -313,6 +315,7 @@ export default function ReportsDashboard({
             <option value="CIKIS">Stok Çıkışı</option>
             <option value="TRANSFER">Transfer</option>
             <option value="SAYIM">Sayım - Düzeltme</option>
+            <option value="IPTAL">İptal Kaydı</option>
           </select>
         )}
 
@@ -596,6 +599,7 @@ export default function ReportsDashboard({
                     <th className="py-2.5 px-3 text-right">Çıkış</th>
                     <th className="py-2.5 px-3 text-right">Transfer</th>
                     <th className="py-2.5 px-3 text-right">Sayım</th>
+                    <th className="py-2.5 px-3 text-right">İptal</th>
                     <th className="py-2.5 px-3 text-right">Toplam</th>
                   </tr>
                 </thead>
@@ -619,6 +623,9 @@ export default function ReportsDashboard({
                       </td>
                       <td className="py-2.5 px-3 text-right text-amber-700 font-semibold">
                         {row.SAYIM}
+                      </td>
+                      <td className="py-2.5 px-3 text-right text-slate-600 font-semibold">
+                        {row.IPTAL}
                       </td>
                       <td className="py-2.5 px-3 text-right font-bold text-slate-900">
                         {row.total}
@@ -675,7 +682,9 @@ export default function ReportsDashboard({
                           <td className="py-2.5 px-3 font-medium text-slate-800">
                             {usr?.full_name || usr?.email || '-'}
                           </td>
-                          <td className="py-2.5 px-3 font-semibold text-slate-700">{txType}</td>
+                          <td className="py-2.5 px-3 font-semibold text-slate-700">
+                            {TX_LABELS[txType]?.label || txType}
+                          </td>
                           <td className="py-2.5 px-3">
                             <span className="font-mono font-bold mr-1.5">{prod?.sku}</span>
                             <span>{prod?.name}</span>
