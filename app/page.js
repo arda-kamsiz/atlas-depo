@@ -1,6 +1,6 @@
 'use client';
 
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { supabase } from '@/lib/supabase';
 import { checkAndTriggerStockCountReminder } from '@/lib/notifications';
 import StockWorkflow from '@/components/StockWorkflow';
@@ -26,6 +26,20 @@ const VIEW_LABELS = {
   PERSONNEL: 'Personel Yönetimi',
   BARCODES: 'Barkod Etiketleri',
 };
+
+const VIEW_HASHES = {
+  MENU: '',
+  OPERATIONS: '#depo-islemleri',
+  REPORTS: '#raporlar',
+  ORDERS: '#siparis-islemleri',
+  PERSONNEL: '#personel',
+  BARCODES: '#barkod-etiketleri',
+};
+
+function buildViewUrl(view) {
+  const hash = VIEW_HASHES[view] || '';
+  return `${window.location.pathname}${window.location.search}${hash}`;
+}
 
 function getRoleDisplayName(role) {
   const r = (role || '').toLowerCase();
@@ -63,6 +77,19 @@ export default function AtlasDepoApp() {
   const [transitionNotice, setTransitionNotice] = useState(null);
   const [stockCountBanner, setStockCountBanner] = useState(null);
 
+  const currentViewRef = useRef('MENU');
+  const viewHistoryDepthRef = useRef(0);
+  const sessionRef = useRef(null);
+  const roleRef = useRef(null);
+
+  useEffect(() => {
+    sessionRef.current = session;
+  }, [session]);
+
+  useEffect(() => {
+    roleRef.current = profile?.role || null;
+  }, [profile?.role]);
+
   const scrollToTopSmooth = useCallback(() => {
     if (typeof window !== 'undefined') {
       window.scrollTo({ top: 0, behavior: 'smooth' });
@@ -71,6 +98,31 @@ export default function AtlasDepoApp() {
 
   const navigateToView = useCallback(
     (nextView, noticeMessage = null) => {
+      if (typeof window !== 'undefined') {
+        if (nextView === 'MENU' && viewHistoryDepthRef.current > 0) {
+          const stepsBack = viewHistoryDepthRef.current;
+          viewHistoryDepthRef.current = 0;
+          currentViewRef.current = 'MENU';
+          window.history.go(-stepsBack);
+        } else if (nextView !== currentViewRef.current) {
+          const prevState =
+            window.history.state && typeof window.history.state === 'object'
+              ? window.history.state
+              : {};
+          const nextDepth =
+            nextView === 'MENU' ? 0 : viewHistoryDepthRef.current + 1;
+          window.history.pushState(
+            { ...prevState, atlasView: nextView, atlasDepth: nextDepth },
+            '',
+            buildViewUrl(nextView)
+          );
+          viewHistoryDepthRef.current = nextDepth;
+          currentViewRef.current = nextView;
+        }
+      } else {
+        currentViewRef.current = nextView;
+      }
+
       setActiveView(nextView);
       setViewRenderKey((prev) => prev + 1);
       if (noticeMessage) {
@@ -86,6 +138,51 @@ export default function AtlasDepoApp() {
     },
     [scrollToTopSmooth]
   );
+
+  useEffect(() => {
+    const handlePopState = (event) => {
+      if (!sessionRef.current?.user) return;
+      const state =
+        event.state && typeof event.state === 'object' ? event.state : {};
+      let targetView =
+        state.atlasView && VIEW_LABELS[state.atlasView]
+          ? state.atlasView
+          : 'MENU';
+
+      const role = roleRef.current;
+      if (
+        (targetView === 'REPORTS' &&
+          role !== 'sorumlu' &&
+          role !== 'yonetici') ||
+        ((targetView === 'PERSONNEL' || targetView === 'BARCODES') &&
+          role !== 'yonetici')
+      ) {
+        targetView = 'MENU';
+      }
+
+      const nextDepth =
+        typeof state.atlasDepth === 'number' ? state.atlasDepth : 0;
+      viewHistoryDepthRef.current = nextDepth;
+
+      if (currentViewRef.current === targetView) return;
+
+      currentViewRef.current = targetView;
+      setActiveView(targetView);
+      setViewRenderKey((prev) => prev + 1);
+      setTransitionNotice(null);
+      if (targetView !== 'ORDERS') {
+        setPrefillSupplyOrder(null);
+      }
+      if (targetView === 'MENU') {
+        setStockStartOperation(null);
+        setOrderStartTab('MENU');
+      }
+      scrollToTopSmooth();
+    };
+
+    window.addEventListener('popstate', handlePopState);
+    return () => window.removeEventListener('popstate', handlePopState);
+  }, [scrollToTopSmooth]);
 
   useEffect(() => {
     if (!transitionNotice) return;
@@ -116,6 +213,19 @@ export default function AtlasDepoApp() {
 
   useEffect(() => {
     if (sessionUserId) {
+      currentViewRef.current = 'MENU';
+      viewHistoryDepthRef.current = 0;
+      if (typeof window !== 'undefined') {
+        const prevState =
+          window.history.state && typeof window.history.state === 'object'
+            ? window.history.state
+            : {};
+        window.history.replaceState(
+          { ...prevState, atlasView: 'MENU', atlasDepth: 0 },
+          '',
+          buildViewUrl('MENU')
+        );
+      }
       setActiveView('MENU');
       setStockStartOperation(null);
       setOrderStartTab('MENU');
@@ -127,6 +237,23 @@ export default function AtlasDepoApp() {
       scrollToTopSmooth();
       loadAllData(sessionUserId);
     } else {
+      currentViewRef.current = 'MENU';
+      viewHistoryDepthRef.current = 0;
+      if (
+        typeof window !== 'undefined' &&
+        window.location.hash !== '' &&
+        Object.values(VIEW_HASHES).includes(window.location.hash)
+      ) {
+        const prevState =
+          window.history.state && typeof window.history.state === 'object'
+            ? window.history.state
+            : {};
+        window.history.replaceState(
+          { ...prevState, atlasView: 'MENU', atlasDepth: 0 },
+          '',
+          buildViewUrl('MENU')
+        );
+      }
       setProfile(null);
       setProfiles([]);
       setLocations([]);
@@ -437,67 +564,6 @@ export default function AtlasDepoApp() {
               {loginLoading ? 'Giriş yapılıyor...' : 'Sisteme Giriş Yap'}
             </button>
           </form>
-
-          <div className="mt-6 pt-5 border-t border-slate-200 space-y-2">
-            <p className="text-xs font-medium text-slate-500">Test Hesabı Seç (şifre ayrıca iletilir):</p>
-
-            <div className="grid grid-cols-2 gap-2">
-              <button
-                type="button"
-                onClick={() => {
-                  setEmail('yonetici@atlasdepo.com');
-                  setPassword('');
-                }}
-                className="text-xs py-2 px-2.5 rounded-lg border border-indigo-300 bg-indigo-50 hover:bg-indigo-100 text-indigo-900 font-bold"
-              >
-                Sistem Yöneticisi
-              </button>
-
-              <button
-                type="button"
-                onClick={() => {
-                  setEmail('sorumlu@atlasdepo.com');
-                  setPassword('');
-                }}
-                className="text-xs py-2 px-2.5 rounded-lg border border-amber-300 bg-amber-50 hover:bg-amber-100 text-amber-900 font-bold"
-              >
-                Depo Sorumlusu
-              </button>
-            </div>
-
-            <div className="grid grid-cols-3 gap-2 pt-1">
-              <button
-                type="button"
-                onClick={() => {
-                  setEmail('personel1@atlasdepo.com');
-                  setPassword('');
-                }}
-                className="text-xs py-2 px-2 rounded-lg border border-slate-300 hover:bg-slate-50 text-slate-700 font-semibold"
-              >
-                Pamukkale Pers.
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setEmail('personel2@atlasdepo.com');
-                  setPassword('');
-                }}
-                className="text-xs py-2 px-2 rounded-lg border border-slate-300 hover:bg-slate-50 text-slate-700 font-semibold"
-              >
-                Merkezefendi Pers.
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setEmail('personel3@atlasdepo.com');
-                  setPassword('');
-                }}
-                className="text-xs py-2 px-2 rounded-lg border border-slate-300 hover:bg-slate-50 text-slate-700 font-semibold"
-              >
-                Acıpayam Pers.
-              </button>
-            </div>
-          </div>
         </div>
       </div>
     );
